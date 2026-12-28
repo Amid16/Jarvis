@@ -2,6 +2,7 @@
 
 import json
 import shutil
+import sys
 import threading
 import unittest
 from pathlib import Path
@@ -20,6 +21,18 @@ def step(action, **args):
 
 
 class BrowserTest(unittest.TestCase):
+    def test_browser_always_opens_google_chrome_in_its_own_profile(self):
+        api = Mock()
+        launch = api.sync_playwright.return_value.start.return_value.chromium.launch_persistent_context
+        browser = BrowserSession(BrowserGate(Mock()))
+        with patch.dict(sys.modules, {"playwright.sync_api": api}):
+            browser._start()
+            self.addCleanup(browser.close)
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.kwargs["channel"], "chrome")
+        self.assertFalse(launch.call_args.kwargs["headless"])
+        self.assertEqual(Path(launch.call_args.args[0]).name, "ChromeProfile")
+
     def test_only_public_https(self):
         for url in ("file:///test", "javascript:void(0)", "https://user:pass@example.org",
                     "http://example.org", "https://127.0.0.1", "https://[::1]/", "https://intranet.local/",

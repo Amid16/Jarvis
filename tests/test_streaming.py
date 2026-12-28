@@ -1,0 +1,204 @@
+"""Потоковые ответы через локальный HTTP-сервер. Не требует запущенной Ollama."""
+
+import json
+import os
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QLabel, QPushButton
+
+from ai.stream import OllamaStream
+from ui import MainWindow
+from UI.ui import Answer, Message
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append(data)
+        self.server.received.set()
+        try:
+            if self.server.before_headers:
+                self.server.resume.wait(8)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for item in self.server.parts:
+                if item is None:
+                    self.server.resume.wait(8)
+                    continue
+                line = json.dumps(item, ensure_ascii=False).encode() + b"\n"
+                # Граница HTTP-чанка в середине символа UTF-8.
+                split = next((i + 1 for i, b in enumerate(line) if b > 127), 4)
+                for chunk in (line[:split], line[split:]):
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+        except OSError:
+            pass  # клиент остановил генерацию
+
+
+class StreamTest(unittest.TestCase):
+    def test_intermediate_text_and_agent_report_are_not_final_answer(self):
+        deltas = []
+        stream = OllamaStream(lambda *args: deltas.append(args))
+        call = {"function": {"name": "search_memory", "arguments": {"query": "чай"}}}
+        lines = [
+            {"message": {"content": "Проверю."}},
+            {"message": {"tool_calls": [call]}},
+            {"message": {}, "done": True, "eval_count": 12},
+        ]
+        result = stream._read(map(json.dumps, lines))
+        self.assertEqual(result["message"]["tool_calls"], [call])
+        self.assertEqual(result["eval_count"], 12)
+        self.assertEqual(deltas[-1], ("reset", ""))
+        stream._read([json.dumps({"message": {"content": "Служебный отчёт"}, "done": True})], agent=True)
+        self.assertNotIn("Служебный отчёт", str(deltas))
+
+    def test_bad_stream_is_not_a_completed_answer(self):
+        stream = OllamaStream(lambda *_: None)
+        with self.assertRaises(ConnectionError):
+            stream._read(['{"message":{"content":"hi"}}'])
+        with self.assertRaisesRegex(RuntimeError, "Ollama"):
+            stream._read(['{"error":"unavailable"}'])
+
+
+class StreamWindowTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch("memory.chat_history.HISTORY_PATH", folder / "test.db"))
+        self.enterContext(patch("memory.database.DATABASE_PATH", ":memory:"))
+        server = self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        self.enterContext(patch("ai.ollama.OLLAMA_URL", f"http://127.0.0.1:{server.server_port}"))
+        server.parts = [
+            {"message": {"thinking": "Тестовое поле"}},
+            {"message": {"content": "При"}},
+            None,
+            {"message": {"content": "вет, **мир**!"}},
+            {"message": {}, "done": True},
+        ]
+        server.requests = []
+        server.before_headers = False
+        server.received = threading.Event()
+        server.resume = threading.Event()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.resume.set)
+        self.window = MainWindow()
+        self.view = self.window.view
+        self.addCleanup(self.close_window)
+        self.window.show()
+        self.wait(lambda: self.window.initialized)
+
+    def close_window(self):
+        self.window.close()
+        self.wait(lambda: not self.window.thread.isRunning())
+
+    def wait(self, condition):
+        for _ in range(400):
+            QTest.qWait(10)
+            if condition():
+                return
+        self.fail("Истекло время ожидания окна")
+
+    def send(self):
+        self.view.line.setPlainText("Привет")
+        self.view.send.click()
+
+    def first_chunk(self):
+        self.send()
+        self.wait(lambda: self.view.streaming and self.view.streaming.body and self.view.streaming.body.isVisible())
+        self.assertTrue(self.view.stop_response.isVisible())
+        self.assertEqual(self.view.streaming.body.toPlainText(), "При")
+
+    def test_live_text_thinking_copy_and_playback(self):
+        self.first_chunk()
+        self.assertTrue(self.server.requests[0]["stream"])
+        answer = self.view.streaming
+        self.assertFalse(answer.thoughts.isVisible())
+        answer.findChild(QPushButton, "thoughts").click()
+        self.wait(answer.thoughts.isVisible)
+        self.assertEqual(answer.thoughts.toPlainText(), "Тестовое поле")
+        self.server.resume.set()
+        self.wait(self.view.line.isEnabled)
+        self.assertFalse(self.view.stop_response.isVisible())
+        self.assertEqual(self.view.findChildren(Message, "assistant"), [answer.body])
+        self.assertEqual(answer.body.toPlainText(), "Привет, мир!")
+        self.assertNotIn("Тестовое поле", str(self.window.worker.jarvis.transcript))
+        self.assertNotIn("Тестовое поле", str(self.window.worker.jarvis.conversation.messages))
+        answer.findChild(QPushButton, "round").click()
+        self.assertEqual(self.app.clipboard().text(), "Привет, **мир**!")
+
+        started = threading.Event()
+        ended = threading.Event()
+        def speak(text, *, cancelled):
+            started.set()
+            if cancelled.wait(4):
+                ended.set()
+        with patch("core.jarvis.Jarvis.speak", side_effect=speak) as play:
+            answer.speaker.click()
+            self.wait(started.is_set)
+            self.assertTrue(self.view.line.isEnabled())
+            self.assertEqual(play.call_args.args[0], "Привет, мир!")
+            self.assertEqual(answer.speaker.toolTip(), "Остановить озвучку")
+            answer.speaker.click()
+            self.wait(ended.is_set)
+            self.assertEqual(answer.speaker.toolTip(), "Озвучить ответ")
+
+    def test_stop_midstream_preserves_only_visible_text_and_next_message_works(self):
+        self.first_chunk()
+        self.view.stop_response.click()
+        self.wait(self.view.line.isEnabled)
+        self.assertFalse(self.server.resume.is_set())
+        core = self.window.worker.jarvis
+        self.assertEqual(core.transcript[-2:], [("assistant", "При"), ("note", "Ответ остановлен.")])
+        self.assertEqual(core._chat_turns, 0)
+        self.assertEqual(list(core.history.load(core.chat_id))[0].kind, "stopped")
+        self.assertNotIn("Привет", str(core.conversation.messages))
+        key = core.chat_id
+        self.window.switch_chat(0)
+        self.wait(self.view.line.isEnabled)
+        self.window.switch_chat(key)
+        self.wait(self.view.line.isEnabled)
+        self.assertEqual(self.view.findChild(Answer).body.toPlainText(), "При")
+        self.assertIsNone(self.view.findChild(Message, "thinking"))
+        self.server.resume.set()
+        self.send()
+        self.wait(self.view.line.isEnabled)
+        self.assertEqual(core._chat_turns, 1)
+        self.assertEqual(core.transcript[-1], ("assistant", "Привет, **мир**!"))
+
+    def test_escape_before_first_token(self):
+        self.server.before_headers = True
+        self.send()
+        self.wait(self.server.received.is_set)
+        QTest.keyClick(self.window, Qt.Key.Key_Escape)
+        self.wait(self.view.line.isEnabled)
+        self.assertFalse(self.server.resume.is_set())
+        self.assertFalse(self.view.findChildren(Message, "assistant"))
+        self.assertEqual(self.view.transcript.findChild(QLabel, "note").text(), "Ответ остановлен.")
+
+    def test_close_cancels_pending_http_request(self):
+        self.server.before_headers = True
+        self.send()
+        self.wait(self.server.received.is_set)
+        self.close_window()
+        self.assertFalse(self.server.resume.is_set())

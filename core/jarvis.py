@@ -22,6 +22,7 @@ from datetime import datetime
 from ai.action_context import ActionContext
 from ai.ollama import OllamaProvider
 from ai.prompts.loader import load_prompt
+from ai.stream import GenerationStopped
 from config import (
     MAX_HISTORY_CHARS,
     MEMORY_ANALYZE_EVERY,
@@ -43,6 +44,7 @@ class Reply:
     text: str
 
     # chat         — обычный ответ модели (его можно озвучить)
+    # stopped      — видимая часть прерванного ответа, без участия в анализе
     # command      — результат команды памяти (запомни:, память, ...)
     # confirmation — JARVIS ждёт «да» или «нет»
     # error        — не получилось (Ollama недоступна и т.п.)
@@ -279,6 +281,9 @@ class Jarvis:
                 )
             else:
                 answer = self.provider.chat(messages)
+        except GenerationStopped as stopped:
+            self.conversation.messages.pop()
+            return Reply(stopped.partial, kind="stopped")
         except Exception as error:
             # Не оставляем в истории вопрос без ответа.
             self.conversation.messages.pop()
@@ -574,7 +579,7 @@ class Jarvis:
 
             return self._stt
 
-    def speak(self, text: str):
+    def speak(self, text: str, *, cancelled: threading.Event | None = None):
         """Озвучивает текст. Блокирует поток до конца озвучки."""
         if not (text or "").strip():
             return
@@ -582,10 +587,12 @@ class Jarvis:
         tts = self._get_tts()
 
         with self._speak_lock:
+            if cancelled is not None and cancelled.is_set():
+                return
             emit("status", "speaking")
 
             try:
-                tts.speak(text)
+                tts.speak(text, cancelled=cancelled)
             finally:
                 self._voice_done()
 

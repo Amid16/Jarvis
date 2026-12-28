@@ -3,7 +3,6 @@
 import json
 import os
 import re
-import sys
 from pathlib import Path
 from threading import Condition
 from urllib.parse import urlsplit
@@ -68,7 +67,7 @@ class BrowserGate:
 
 def profile_path():
     root = os.getenv("LOCALAPPDATA") or os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share"
-    return Path(root) / "Jarvis" / "BrowserProfile"
+    return Path(root) / "Jarvis" / "ChromeProfile"
 
 
 def origin(url):
@@ -115,18 +114,16 @@ class BrowserSession:
         try:
             self.playwright = sync_playwright().start()
             chromium = self.playwright.chromium
-            options = dict(headless=False, no_viewport=True, accept_downloads=False,
-                           chromium_sandbox=True, timeout=20000)
-            # На Windows используем установленный Edge. Остальные платформы — Chromium.
-            if sys.platform == "win32" and not Path(chromium.executable_path).exists():
-                options["channel"] = "msedge"
-            self.context = chromium.launch_persistent_context(str(profile_path()), **options)
+            self.context = chromium.launch_persistent_context(
+                str(profile_path()), channel="chrome", headless=False, no_viewport=True,
+                accept_downloads=False, chromium_sandbox=True, timeout=20000,
+            )
             self.context.set_default_timeout(4000)
             self.context.set_default_navigation_timeout(15000)
         except Exception:
             self.close()
-            raise BrowserUnavailable("Не удалось открыть браузер. Закройте другие окна профиля JARVIS "
-                                     "или установите Chromium командой python -m playwright install chromium.") from None
+            raise BrowserUnavailable("Не удалось открыть Google Chrome. Проверьте, что Chrome установлен, "
+                                     "и закройте другие окна профиля JARVIS.") from None
 
     def _page(self):
         pages = [page for page in self.context.pages if not page.is_closed()]

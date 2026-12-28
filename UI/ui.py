@@ -31,6 +31,9 @@ PATHS = {
     "plus": "M4 12h16M12 4v16",
     "mic": "M9 6a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0ZM5 11v1a7 7 0 0 0 14 0v-1M12 19v3",
     "stop": "M6 6h12v12H6Z",
+    "speaker": "M3 9h4l5-4v14l-5-4H3ZM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13",
+    "right": "M9 5l7 7-7 7",
+    "down": "M5 9l7 7 7-7",
     "send": "M12 20V4m-7 7 7-7 7 7",
     "copy": "M8 10q0-2 2-2h9q2 0 2 2v9q0 2-2 2h-9q-2 0-2-2ZM15 5q0-2-2-2H5q-2 0-2 2v8q0 2 2 2",
     "check": "M4 12l5 5L20 6",
@@ -47,9 +50,10 @@ PATHS = {
 
 def icon(name, color="#eeeeee"):
     stroke = {"more": 3, "send": 2.2, "logo": 1.5}.get(name, 1.8)
+    fill = color if name == "stop" else "none"
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
            f'<path d="{PATHS[name]}" stroke="{color}" stroke-width="{stroke}" '
-           'stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>')
+           f'stroke-linecap="round" stroke-linejoin="round" fill="{fill}"/></svg>')
     pixmap = QPixmap(72, 72)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
@@ -102,6 +106,10 @@ QPushButton#suggestion { border: 1px solid #444; border-radius: 19px;
                         font-size: 14px; color: #c4c4c4; padding: 0 14px; }
 QTextBrowser { font-size: 16px; selection-background-color: #37608e; }
 QTextBrowser#user { background: #303030; border-radius: 20px; padding: 10px 17px; }
+QTextBrowser#thinking { color: #b6b6b6; font-size: 14px; padding-left: 13px;
+                        border-left: 2px solid #474747; }
+QPushButton#thoughts { color: #bdbdbd; padding: 3px 8px 3px 0; }
+QPushButton#thoughts:hover { color: #fafafa; }
 QScrollBar:vertical { width: 7px; background: transparent; }
 QScrollBar::handle:vertical { background: #515151; min-height: 28px; border-radius: 3px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
@@ -179,12 +187,22 @@ class Message(QTextBrowser):
         self.document().documentLayout().documentSizeChanged.connect(self.fit)
         if role == "assistant":
             self.anchorClicked.connect(self._open_source)
+        self.render_text(text)
+
+    def render_text(self, text):
+        if self.objectName() == "assistant":
             features = QTextDocument.MarkdownFeature
             self.document().setMarkdown(text, features.MarkdownDialectGitHub | features.MarkdownNoHTML)
             self._format_blocks()
         else:
             self.setPlainText(text)
         self.moveCursor(QTextCursor.MoveOperation.Start)
+
+    def add_delta(self, text):
+        # Не разбираем весь Markdown заново на каждом токене.
+        cursor = QTextCursor(self.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(text)
 
     @staticmethod
     def _open_source(url):
@@ -219,8 +237,76 @@ class Message(QTextBrowser):
         event.ignore()
 
 
+class Answer(QWidget):
+    """Один блок на весь ответ, от первого фрагмента до итогового Markdown."""
+
+    def __init__(self, view):
+        super().__init__(view.transcript)
+        self.view = view
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.column = layout(self, gap=5)
+        self.thoughts = None
+        self.body = None
+
+    def add_delta(self, kind, text):
+        if kind == "thinking":
+            if self.thoughts is None:
+                self.thoughts = Message(self, "thinking", "")
+                self.thoughts.hide()
+                toggle = button("right", "Показать или скрыть рассуждения", "Рассуждения", "thoughts", 14, "#aaa")
+                toggle.setCheckable(True)
+                toggle.setFixedHeight(29)
+                toggle.toggled.connect(self.thoughts.setVisible)
+                toggle.toggled.connect(lambda opened: toggle.setIcon(icon("down" if opened else "right", "#aaa")))
+                self.column.insertWidget(0, toggle, alignment=Qt.AlignmentFlag.AlignLeft)
+                self.column.insertWidget(1, self.thoughts)
+            self.thoughts.add_delta(text)
+        elif kind == "reset":
+            if self.body:
+                self.body.clear()
+                self.body.hide()
+        elif kind == "content":
+            if self.body is None:
+                self.body = Message(self, "assistant", "")
+                self.column.addWidget(self.body)
+            self.body.show()
+            self.body.add_delta(text)
+
+    def finish(self, role, text):
+        if self.body is not None and self.body.objectName() != role:
+            self.body.hide()
+            self.body.deleteLater()
+            self.body = None
+        if not text:
+            return
+        if self.body is None:
+            self.body = Message(self, role, text)
+            self.column.addWidget(self.body)
+        else:
+            self.body.render_text(text)
+            self.body.show()
+        controls = layout(row=True, gap=1)
+        copy = button("copy", "Скопировать ответ", size=16, color="#aaa")
+        copy.clicked.connect(lambda: self.view._copy(copy, text))
+        controls.addWidget(copy)
+        if role == "assistant":
+            self.speaker = button("speaker", "Озвучить ответ", size=19, color="#bbb")
+            self.speaker.clicked.connect(lambda: self.view.speech_requested.emit(self, self.body.toPlainText()))
+            controls.addWidget(self.speaker)
+        controls.addStretch()
+        self.column.addLayout(controls)
+
+    def set_playing(self, playing):
+        hint = "Остановить озвучку" if playing else "Озвучить ответ"
+        self.speaker.setToolTip(hint)
+        self.speaker.setAccessibleName(hint)
+        self.speaker.setIcon(icon("stop", "#ff8787") if playing else icon("speaker", "#bbb"))
+
+
 class ChatView(QWidget):
     """Отображение и действия пользователя. Ядро не зависит от Qt."""
+
+    speech_requested = pyqtSignal(object, str)
 
     def __init__(self, user_name):
         super().__init__()
@@ -232,6 +318,7 @@ class ChatView(QWidget):
         self._empty = True
         self._busy = True
         self._recording = False
+        self.streaming = None
 
         window = layout(self, row=True)
         self.sidebar = QFrame()
@@ -380,12 +467,16 @@ class ChatView(QWidget):
         self.tools = button("tune", "Инструменты JARVIS", " Инструменты", "tools", 18)
         self.mic = button("mic", "Диктовать")
         self.send = button("send", "Отправить (Enter)", style="send", size=21, color="#141414")
+        self.stop_response = button("stop", "Остановить ответ (Esc)", style="send", size=23, color="#141414")
+        self.set_generating(False)
+        QShortcut("Esc", self, activated=self.stop_response.click)
         actions.addWidget(self.attach)
         actions.addWidget(self.tools)
         actions.addStretch()
         actions.addWidget(self.mic)
         actions.addSpacing(2)
         actions.addWidget(self.send)
+        actions.addWidget(self.stop_response)
         field.addLayout(actions)
         outer.addWidget(self.composer)
         self.hints = QWidget()
@@ -483,6 +574,7 @@ class ChatView(QWidget):
         self.section.setText("Ничего не найдено" if not self.history.count() else "Недавние")
 
     def show_chat(self, messages):
+        self.streaming = None
         while self.messages.count():
             self.messages.takeAt(0).widget().deleteLater()
         self.set_empty(not messages)
@@ -506,16 +598,34 @@ class ChatView(QWidget):
             row.addWidget(message, 4)
             self.messages.addWidget(line)
         else:
-            answer = QWidget(self.transcript)
-            answer.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-            column = layout(answer, gap=4)
-            column.addWidget(Message(answer, role, text))
-            copy = button("copy", "Скопировать ответ", size=16, color="#aaa")
-            copy.clicked.connect(lambda: self._copy(copy, text))
-            column.addWidget(copy)
+            answer = Answer(self)
+            answer.finish(role, text)
             self.messages.addWidget(answer)
         self._follow = True
         self._scroll_if_following()
+
+    def set_generating(self, active):
+        self.send.setVisible(not active)
+        self.stop_response.setEnabled(active)
+        self.stop_response.setVisible(active)
+
+    def add_delta(self, kind, text):
+        if self.streaming is None:
+            self.streaming = Answer(self)
+            self.messages.addWidget(self.streaming)
+        self.streaming.add_delta(kind, text)
+        self._scroll_if_following()
+
+    def finish_reply(self, kind, text):
+        self.set_generating(False)
+        role = "assistant" if kind in ("chat", "stopped") else kind
+        if self.streaming is not None:
+            self.streaming.finish(role, text)
+            self.streaming = None
+        elif text and kind != "empty":
+            self.append_message(role, text)
+        if kind == "stopped":
+            self.append_message("note", "Ответ остановлен.")
 
     def _track_scroll(self, value):
         self._follow = value >= self.scroll.verticalScrollBar().maximum() - 2

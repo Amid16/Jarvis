@@ -1,7 +1,9 @@
 import os
 import re
 import threading
+import textwrap
 import warnings
+import wave
 
 import torch
 import winsound
@@ -43,7 +45,8 @@ def _split_into_chunks(text: str) -> list[str]:
     if current:
         chunks.append(current.strip())
 
-    return chunks
+    # Код и списки в ответах часто содержат длинные строки без точек.
+    return [part for chunk in chunks for part in textwrap.wrap(chunk, MAX_CHARS_PER_CHUNK)]
 
 
 class TextToSpeech:
@@ -84,11 +87,11 @@ class TextToSpeech:
 
         self.model.to(self.device)
 
-    def speak(self, text: str):
+    def speak(self, text: str, *, cancelled: threading.Event | None = None):
         if not text.strip():
             return
 
-        self._stop_requested.clear()
+        self._stop_requested = cancelled if cancelled is not None else threading.Event()
 
         prepared_text = prepare_for_speech(text)
 
@@ -105,11 +108,19 @@ class TextToSpeech:
                 sample_rate=SAMPLE_RATE
             )
 
-            winsound.PlaySound(wav_path, winsound.SND_FILENAME)
-
-            os.remove(wav_path)
+            try:
+                if self._stop_requested.is_set():
+                    break
+                with wave.open(str(wav_path), "rb") as wav:
+                    seconds = wav.getnframes() / wav.getframerate()
+                winsound.PlaySound(str(wav_path), winsound.SND_FILENAME | winsound.SND_ASYNC)
+                try:
+                    self._stop_requested.wait(seconds + 0.1)
+                finally:
+                    winsound.PlaySound(None, 0)
+            finally:
+                os.remove(wav_path)
 
     def stop(self):
         """Прерывает озвучку, которая сейчас играет (можно из другого потока)."""
         self._stop_requested.set()
-        winsound.PlaySound(None, winsound.SND_PURGE)

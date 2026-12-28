@@ -18,6 +18,7 @@ from config import (
 from ai.action_context import ActionContext
 from ai.provider import AIProvider
 from ai.prompts.loader import load_prompt
+from ai.stream import GenerationStopped, OllamaStream
 from core.events import emit
 from tools.browser import BrowserStopped, BrowserUnavailable
 from tools.web_search import web_search
@@ -665,8 +666,13 @@ RUN_AGENT_TOOL = {
 
 class OllamaProvider(AIProvider):
 
-    def __init__(self, browser=None):
+    def __init__(self, browser=None, stream: OllamaStream | None = None):
         self.browser = browser
+        self.stream = stream
+
+    def _check_stop(self):
+        if self.stream is not None:
+            self.stream.check()
 
     def chat(
         self, messages: list[dict], *, actions: ActionContext | None = None,
@@ -696,6 +702,7 @@ class OllamaProvider(AIProvider):
                 num_ctx=CHAT_NUM_CTX
             )
             message = result["message"]
+            self._check_stop()
             if self.browser is not None and self.browser.gate.cancelled:
                 return "Работа в браузере остановлена."
 
@@ -707,6 +714,7 @@ class OllamaProvider(AIProvider):
             working_messages.append(message)
 
             for call in tool_calls:
+                self._check_stop()
                 function = call.get("function", {})
                 name = function.get("name")
                 arguments = function.get("arguments", {})
@@ -720,9 +728,11 @@ class OllamaProvider(AIProvider):
                         try:
                             content = self.browser.run(arguments)
                         except BrowserStopped:
+                            self._check_stop()
                             return "Работа в браузере остановлена."
                         except BrowserUnavailable as error:
                             return str(error)
+                        self._check_stop()
                         if self.browser.gate.cancelled:
                             return "Работа в браузере остановлена."
                         self.browser.gate.report("thinking", "Обдумываю результат", 0)
@@ -815,6 +825,8 @@ class OllamaProvider(AIProvider):
 
         try:
             report = self._run_agent(task, actions)
+        except GenerationStopped:
+            raise
         except Exception as error:
             emit("agent", f"Агент не справился: {error}", level="error")
             emit("status", "thinking")
@@ -851,7 +863,8 @@ class OllamaProvider(AIProvider):
                 model=OLLAMA_AGENT_MODEL,
                 tools=TOOLS,
                 temperature=AGENT_TEMPERATURE,
-                num_ctx=AGENT_NUM_CTX
+                num_ctx=AGENT_NUM_CTX,
+                agent=True,
             )
             message = result["message"]
 
@@ -863,6 +876,7 @@ class OllamaProvider(AIProvider):
             working_messages.append(message)
 
             for call in tool_calls:
+                self._check_stop()
                 tool_result = self._run_tool(call, allow_overwrite)
 
                 function = call.get("function", {})
@@ -882,7 +896,8 @@ class OllamaProvider(AIProvider):
             model=OLLAMA_AGENT_MODEL,
             tools=None,
             temperature=AGENT_TEMPERATURE,
-            num_ctx=AGENT_NUM_CTX
+            num_ctx=AGENT_NUM_CTX,
+            agent=True,
         )
         return self._compose_report(result["message"], tool_log)
 
@@ -895,13 +910,9 @@ class OllamaProvider(AIProvider):
         text = (message.get("content") or "").strip()
 
         if not text:
-            thinking = (message.get("thinking") or "").strip()
-
             emit(
                 "agent",
-                f"Агент вернул пустой текст. Поля ответа: "
-                f"{sorted(message.keys())}"
-                + (f". Мысли модели: {thinking[:200]}" if thinking else ""),
+                f"Агент вернул пустой текст. Поля ответа: {sorted(message.keys())}",
                 level="warning"
             )
 
@@ -961,7 +972,9 @@ class OllamaProvider(AIProvider):
         model: str,
         tools: list = None,
         temperature: float = None,
-        num_ctx: int = None
+        num_ctx: int = None,
+        *,
+        agent: bool = False,
     ) -> dict:
         data = {
             "model": model,
@@ -983,15 +996,19 @@ class OllamaProvider(AIProvider):
         if options:
             data["options"] = options
 
-        request = urllib.request.Request(
-            f"{OLLAMA_URL}/api/chat",
-            data=json.dumps(data).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-
-        with urllib.request.urlopen(request, timeout=OLLAMA_TIMEOUT) as response:
-            result = json.loads(response.read().decode("utf-8"))
+        if self.stream is not None:
+            if model.split(":")[0] == "qwen3":
+                data["think"] = True
+            result = self.stream.request(OLLAMA_URL, data, OLLAMA_TIMEOUT, agent=agent)
+        else:
+            request = urllib.request.Request(
+                f"{OLLAMA_URL}/api/chat",
+                data=json.dumps(data).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+            with urllib.request.urlopen(request, timeout=OLLAMA_TIMEOUT) as response:
+                result = json.loads(response.read().decode("utf-8"))
 
         self._report_usage(model, result, num_ctx)
 

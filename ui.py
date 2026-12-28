@@ -1,13 +1,16 @@
 """Запуск окна JARVIS и связь интерфейса UI/ui.py с ядром."""
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 from PyQt6.QtCore import QObject, QThread, QUrl, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QDesktopServices, QFont
 from PyQt6.QtWidgets import QApplication, QMainWindow
 
 from ai.ollama import OllamaProvider
+from ai.stream import OllamaStream
 from config import USER_NAME, WORKSPACE_DIR
 from core.events import bus
 from core.jarvis import Jarvis
@@ -30,6 +33,8 @@ class JarvisWorker(QObject):
     chat_loaded = pyqtSignal(int, list)
     history_ready = pyqtSignal(str, list)
     reply_ready = pyqtSignal(int, object)
+    delta_ready = pyqtSignal(str, str)
+    speech_done = pyqtSignal(object, str)
     event_received = pyqtSignal(object)
     memories_ready = pyqtSignal(list)
     recording_started = pyqtSignal()
@@ -42,6 +47,8 @@ class JarvisWorker(QObject):
     def __init__(self):
         super().__init__()
         self.jarvis = None
+        self.stream = OllamaStream(self.delta_ready.emit)
+        self.voice_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="silero")
         self.gate = BrowserGate(self.browser_event.emit)
         self.browser = BrowserSession(self.gate)
 
@@ -51,7 +58,7 @@ class JarvisWorker(QObject):
         bus.console_enabled = False
         self.unsubscribe = bus.subscribe(self.event_received.emit)
         try:
-            self.jarvis = Jarvis(provider=OllamaProvider(browser=self.browser),
+            self.jarvis = Jarvis(provider=OllamaProvider(browser=self.browser, stream=self.stream),
                                  background_memory=True, history=ChatHistory("window"))
         except Exception as error:
             self.failed.emit(f"Не удалось запустить JARVIS. {error}")
@@ -92,6 +99,20 @@ class JarvisWorker(QObject):
         else:
             self.browser_ready.emit("")
 
+    @pyqtSlot(str, object)
+    def speak(self, text, cancelled):
+        self.voice_pool.submit(self._play, text, cancelled)
+
+    def _play(self, text, cancelled):
+        error = ""
+        try:
+            if not cancelled.is_set():
+                self.jarvis.speak(text, cancelled=cancelled)
+        except Exception as exc:
+            error = f"Не удалось озвучить ответ. Проверьте установку Silero и PyTorch.\n{exc}"
+        finally:
+            self.speech_done.emit(cancelled, error)
+
     @pyqtSlot()
     def list_memories(self):
         try:
@@ -118,6 +139,7 @@ class JarvisWorker(QObject):
     @pyqtSlot()
     def stop(self):
         try:
+            self.voice_pool.shutdown(wait=True, cancel_futures=True)
             self.browser.close()
             if self.jarvis is not None:
                 self.jarvis.shutdown()
@@ -129,6 +151,7 @@ class JarvisWorker(QObject):
 
 class MainWindow(QMainWindow):
     send_requested = pyqtSignal(str)
+    speech_requested = pyqtSignal(str, object)
     switch_requested = pyqtSignal(int)
     search_requested = pyqtSignal(str)
     memories_requested = pyqtSignal()
@@ -151,6 +174,8 @@ class MainWindow(QMainWindow):
         self.initialized = False
         self.closing = False
         self.recording = False
+        self.playing = None
+        self.speech_cancel = None
         self.view.show_history([], 0)
 
         self.thread = QThread(self)
@@ -158,6 +183,9 @@ class MainWindow(QMainWindow):
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.start)
         self.send_requested.connect(self.worker.send)
+        self.speech_requested.connect(self.worker.speak)
+        self.worker.speech_done.connect(self.on_speech_done)
+        self.worker.delta_ready.connect(self.on_delta)
         self.switch_requested.connect(self.worker.switch)
         self.search_requested.connect(self.worker.list_chats)
         self.memories_requested.connect(self.worker.list_memories)
@@ -179,6 +207,8 @@ class MainWindow(QMainWindow):
         self.thread.finished.connect(self.close)
 
         self.view.send.clicked.connect(self.submit)
+        self.view.stop_response.clicked.connect(self.cancel_response)
+        self.view.speech_requested.connect(self.toggle_speech)
         self.view.new_chat.clicked.connect(self.new_chat)
         self.view.search.textChanged.connect(self.refresh_history)
         self.view.history.itemClicked.connect(self.select_chat)
@@ -190,7 +220,7 @@ class MainWindow(QMainWindow):
         self.view.browser.clicked.connect(self.open_browser)
         # При ожидании человека цикл событий рабочего потока занят.
         # Ответ пробуждает Condition напрямую, не обращаясь к Playwright из GUI.
-        self.view.browser_panel.response.connect(self.worker.gate.respond)
+        self.view.browser_panel.response.connect(self.browser_response)
         self.thread.start()
 
     def on_ready(self):
@@ -231,6 +261,7 @@ class MainWindow(QMainWindow):
             self.switch_chat(key)
 
     def switch_chat(self, key):
+        self.stop_speech()
         self.view.set_busy(True)
         self.view.set_status("Открываю чат…")
         self.switch_requested.emit(key)
@@ -239,22 +270,70 @@ class MainWindow(QMainWindow):
         text = self.view.line.toPlainText().strip()
         if not text or not self.view.send.isEnabled():
             return
+        self.stop_speech()
         self.view.line.clear()
+        self.worker.stream.reset()
         self.worker.gate.reset()
         self.view.browser_panel.reset()
         self.view.set_busy(True)
         self.view.set_status("Думаю…")
+        self.view.set_generating(True)
         self.view.append_message("user", text)
         self.send_requested.emit(text)
+
+    def browser_response(self, decision, ticket):
+        if decision == "stop":
+            self.cancel_response()
+        else:
+            self.worker.gate.respond(decision, ticket)
+
+    def cancel_response(self):
+        self.worker.stream.cancel()
+        self.worker.gate.respond("stop")
+        self.view.stop_response.setEnabled(False)
+        self.view.set_status("Останавливаю…")
+
+    def on_delta(self, kind, text):
+        if self.closing or self.worker.stream.cancelled.is_set():
+            return
+        if kind == "content" and self.view.status.text() != "Пишу ответ…":
+            self.view.set_status("Пишу ответ…")
+        self.view.add_delta(kind, text)
 
     def on_reply(self, key, reply):
         self.current = key
         if self.view.browser_panel.running:
             self.view.browser_panel.update_step("idle", "Управляете вы. JARVIS больше не читает страницу.")
-        if reply.kind != "empty":
-            self.view.append_message("assistant" if reply.kind == "chat" else reply.kind, reply.text)
+        self.view.finish_reply(reply.kind, reply.text)
         self.on_ready()
         self.refresh_history()
+
+    def toggle_speech(self, answer, text):
+        if self.playing is answer:
+            self.stop_speech()
+            return
+        if self.recording or not self.view.line.isEnabled() or self.closing:
+            return
+        self.stop_speech()
+        if text.strip():
+            self.playing = answer
+            self.speech_cancel = Event()
+            answer.set_playing(True)
+            self.view.set_status("Готовлю озвучку…")
+            self.speech_requested.emit(text, self.speech_cancel)
+
+    def stop_speech(self):
+        if self.playing is not None:
+            self.speech_cancel.set()
+            self.playing.set_playing(False)
+            self.playing = self.speech_cancel = None
+            self.view.set_status("Готов", ready=True)
+
+    def on_speech_done(self, cancelled, error):
+        if cancelled is self.speech_cancel and not self.closing:
+            self.stop_speech()
+            if error:
+                self.view.warn(error)
 
     def open_browser(self):
         self.view.set_busy(True)
@@ -298,6 +377,7 @@ class MainWindow(QMainWindow):
             self.view.show_memories(memories)
 
     def dictate(self):
+        self.stop_speech()
         self.view.set_busy(True)
         self.view.set_status("Распознаю…" if self.recording else "Включаю микрофон…")
         self.dictate_requested.emit(self.recording)
@@ -351,6 +431,8 @@ class MainWindow(QMainWindow):
         event.ignore()
         if not self.closing:
             self.closing = True
+            self.stop_speech()
+            self.worker.stream.cancel()
             self.worker.gate.respond("stop")
             self.view.setEnabled(False)
             self.view.set_status("Завершаю работу…")

@@ -22,6 +22,11 @@ class Turn:
         yield "user", self.question
         for note in self.notes:
             yield "note", note
+        if self.kind == "stopped":
+            if self.answer:
+                yield "assistant", self.answer
+            yield "note", "Ответ остановлен."
+            return
         yield "assistant" if self.kind == "chat" else self.kind, self.answer
 
 
