@@ -237,10 +237,11 @@ def add_image_to_pptx(
     for picture in pictures:
         _remove_shape(picture)
 
+    image_path = find_image(image)
     place_image(
         presentation,
         slide,
-        find_image(image),
+        image_path,
         position
     )
 
@@ -249,7 +250,7 @@ def add_image_to_pptx(
     presentation.save(pptx_path)
 
     return ToolSuccess(
-        f"Картинка workspace/{relative_to_workspace(find_image(image))} "
+        f"Картинка workspace/{relative_to_workspace(image_path)} "
         f"добавлена на слайд {slide_number} презентации "
         f"workspace/{filename}. Прежняя версия презентации сохранена "
         f"в workspace/{backup}."

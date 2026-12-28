@@ -1,9 +1,3 @@
-from docx import Document
-from openpyxl import Workbook
-from pptx import Presentation
-from pptx.dml.color import RGBColor
-from pptx.util import Pt
-
 import os
 import re
 
@@ -13,9 +7,6 @@ from tools.workspace import (
     backup_file,
     exists_refusal,
 )
-from tools.pptx_images import check_image, place_image
-from tools.images import check_image_file, find_image
-from tools.docx_images import split_content, add_picture_paragraphs
 
 
 # Минимум слов в документе (заголовок, текст и подписи вместе).
@@ -50,6 +41,10 @@ def create_docx(
 
     if existed and not overwrite:
         return exists_refusal(filename)
+
+    from docx import Document
+    from tools.docx_images import split_content, add_picture_paragraphs
+    from tools.images import check_image_file, find_image
 
     blocks = split_content(content)
 
@@ -101,8 +96,8 @@ def create_docx(
 
 def create_xlsx(
     filename: str,
-    sheet_title: str,
-    rows: list,
+    sheet_title: str = "",
+    rows: list | None = None,
     overwrite: bool = False
 ) -> str:
     if not filename.endswith(".xlsx"):
@@ -120,6 +115,8 @@ def create_xlsx(
             "Таблица не создана: rows пустой. Передай строки таблицы "
             "(первая строка — заголовки) и повтори вызов."
         )
+
+    from openpyxl import Workbook
 
     workbook = Workbook()
     sheet = workbook.active
@@ -139,6 +136,8 @@ def _normalize_hex_color(hex_color: str) -> str:
 
 
 def _apply_text_color(text_frame, hex_color: str):
+    from pptx.dml.color import RGBColor
+
     color = RGBColor.from_string(_normalize_hex_color(hex_color))
 
     for paragraph in text_frame.paragraphs:
@@ -147,12 +146,16 @@ def _apply_text_color(text_frame, hex_color: str):
 
 
 def _apply_font_size(text_frame, font_size: float):
+    from pptx.util import Pt
+
     for paragraph in text_frame.paragraphs:
         for run in paragraph.runs:
             run.font.size = Pt(font_size)
 
 
 def _set_slide_background(slide, hex_color: str):
+    from pptx.dml.color import RGBColor
+
     fill = slide.background.fill
     fill.solid()
     fill.fore_color.rgb = RGBColor.from_string(
@@ -196,6 +199,10 @@ def create_pptx(
             "Презентация не создана: список slides пуст. Передай "
             "слайды (title и bullets) и повтори вызов."
         )
+
+    from pptx import Presentation
+    from tools.pptx_images import check_image, place_image
+    from tools.images import find_image
 
     # Сначала проверяем все картинки: если какой-то нет или она
     # не открывается, не создаём презентацию наполовину.

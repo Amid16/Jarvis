@@ -1,9 +1,8 @@
 from memory.database import Database
-from memory.search import MemorySearch
 from memory.decision import MemoryDecision
 import re
 from core.events import emit
-from memory.deduplication import calculate_keyword_similarity, get_keywords
+from memory.deduplication import get_keywords
 from memory.memory_score import calculate_keyword_match, calculate_memory_score
 
 
@@ -44,113 +43,49 @@ SINGLE_VALUE_FACTS = {
 class MemoryManager:
     def __init__(self):
         self.database = Database()
-        self.search_engine = MemorySearch(self.database)
+        self.search_engine = self.database.search_engine
         self.decision = MemoryDecision()
 
     def remember(self, content: str):
-        emit("memory", f"Checking: {content}", level="debug")
-
-        # Шаг 1. Факты с одним значением (имя, город):
-        # обновляем старую запись без поиска и без AI.
-        fact_type = self._get_fact_type(content)
-
-        if fact_type:
-            for memory_id, existing_content, _ in self.database.get_memories():
-                if self._get_fact_type(existing_content) != fact_type:
-                    continue
-
-                if existing_content.strip().lower() == content.strip().lower():
-                    return "DUPLICATE"
-
-                if self.database.update_memory(memory_id, content):
-                    return "UPDATE"
-
-        # Шаг 2. Ищем похожие воспоминания.
-        similar_memories = self.search(
-            content,
-            limit=5
-        )
-
-        for memory in similar_memories:
-            emit(
-                "memory",
-                f"Candidate [{memory[0]}]: {memory[1]}",
-                level="debug"
-            )
-            emit(
-                "memory",
-                f"Semantic similarity: {memory[3]:.4f}",
-                level="debug"
-            )
-
-            keyword_similarity = calculate_keyword_similarity(
-                content,
-                memory[1]
-            )
-
-            emit(
-                "memory",
-                f"Keyword similarity: {keyword_similarity:.4f}",
-                level="debug"
-            )
-
-        if not similar_memories:
-            self.database.add_memory(content)
-            return "NEW"
-
-        # Шаг 3. Очевидные дубли.
-        for memory in similar_memories:
-            existing_content = memory[1]
-            semantic_similarity = memory[3]
-
-            keyword_similarity = calculate_keyword_similarity(
-                content,
-                existing_content
-            )
-
-            if keyword_similarity >= 0.75:
-                return "DUPLICATE"
-
-            if semantic_similarity >= 0.97:
-                return "DUPLICATE"
-
-        # Шаг 4. Если информация явно новая — сохраняем сразу.
-        if self._is_obviously_new(content, similar_memories):
-            self.database.add_memory(content)
-            return "NEW"
-
-        # Шаг 5. Остались неоднозначные случаи — спрашиваем AI.
-        emit("memory", "Спорный случай, спрашиваю qwen3:4b...")
-
-        decision = self.decision.classify_memory(
-            content,
-            similar_memories
-        )
-
-        decision_type = decision["type"]
-
-        if decision_type == "DUPLICATE":
+        # Точный повтор не требует ни эмбеддинга, ни запроса к языковой модели.
+        if self.database.contains(content):
             return "DUPLICATE"
 
-        if decision_type == "UPDATE":
-            memory_id = decision.get("memory_id")
+        fact_type = self._get_fact_type(content)
+        if fact_type:
+            for memory_id, existing, _ in self.database.get_memories():
+                if self._get_fact_type(existing) == fact_type:
+                    if existing.strip().casefold() == content.strip().casefold():
+                        return "DUPLICATE"
+                    if self.database.update_memory(memory_id, content):
+                        return "UPDATE"
 
-            if not isinstance(memory_id, int):
-                self.database.add_memory(content)
-                return "NEW"
+        # Для поиска, добавления и обновления нужен один и тот же вектор.
+        vector = self.database.embedding_provider.embed(content)
+        candidates = self.search_engine.search(content, limit=5, embedding=vector)
+        words = get_keywords(content)
+        ambiguous = False
+        for _, other, _, similarity in candidates:
+            if similarity >= 0.97:
+                return "DUPLICATE"
+            other_words = get_keywords(other)
+            shared = len(words & other_words)
+            if shared and shared / len(words | other_words) >= 0.75:
+                return "DUPLICATE"
+            if shared >= 2:
+                ambiguous = True
 
-            updated = self.database.update_memory(
-                memory_id,
-                content
-            )
-
-            if updated:
+        if ambiguous:
+            emit("memory", "Уточняю, нужно ли обновить существующий факт.")
+            decision = self.decision.classify_memory(content, candidates)
+            if decision["type"] == "DUPLICATE":
+                return "DUPLICATE"
+            if decision["type"] == "UPDATE" and self.database.update_memory(
+                decision["memory_id"], content, embedding=vector
+            ):
                 return "UPDATE"
 
-            self.database.add_memory(content)
-            return "NEW"
-
-        self.database.add_memory(content)
+        self.database.add_memory(content, embedding=vector)
         return "NEW"
 
     def process_dialog(self, dialog_text: str):
@@ -193,26 +128,10 @@ class MemoryManager:
 
         return None
 
-    def _is_obviously_new(self, content: str, memories):
-        content_keywords = get_keywords(content)
-
-        for memory in memories:
-            existing_keywords = get_keywords(memory[1])
-
-            common_keywords = content_keywords & existing_keywords
-
-            if len(common_keywords) >= 2:
-                return False
-
-        return True
-
     def delete(self, memory_id: int):
         return self.database.delete_memory(memory_id)
 
     def process_message(self, user_message: str):
-        if not self._looks_like_memory(user_message):
-            return False
-
         memory = self._extract_memory(user_message)
 
         if not memory:
@@ -265,39 +184,6 @@ class MemoryManager:
                     return replacement + value
 
         return None
-
-    def _looks_like_memory(self, text: str):
-        text = text.lower().strip()
-
-        memory_patterns = (
-            r"\bя люблю\b",
-            r"\bмне нравится\b",
-            r"\bя изучаю\b",
-            r"\bя учусь\b",
-            r"\bя занимаюсь\b",
-            r"\bя разрабатываю\b",
-            r"\bя делаю\b",
-            r"\bя играю\b",
-            r"\bменя зовут\b",
-            r"\bмоего .* зовут\b",
-            r"\bмоя цель\b",
-            r"\bя хочу научиться\b",
-            r"\bя построил\b",
-            r"\bя построила\b",
-            r"\bя создал\b",
-            r"\bя создала\b",
-            r"\bя сделал\b",
-            r"\bя сделала\b",
-            r"\bя живу в\b",
-            r"\bя переехал в\b",
-            r"\bя переехала в\b",
-        )
-
-        for pattern in memory_patterns:
-            if re.search(pattern, text):
-                return True
-
-        return False
 
     def get_all(self):
         return self.database.get_memories()

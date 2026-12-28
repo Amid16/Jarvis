@@ -2,6 +2,7 @@ import os
 
 from config import WORKSPACE_DIR
 from tools import ToolSuccess
+from tools.images import IMAGE_EXTENSIONS
 from tools.workspace import (
     BACKUP_DIR_NAME,
     ensure_workspace,
@@ -10,10 +11,6 @@ from tools.workspace import (
     safe_path,
 )
 
-
-IMAGE_EXTENSIONS = {
-    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp"
-}
 
 MAX_LISTED_FILES = 200
 

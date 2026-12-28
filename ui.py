@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 
-from PyQt6.QtCore import QObject, QThread, QUrl, Qt, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, QThread, QTimer, QUrl, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QDesktopServices, QFont
 from PyQt6.QtWidgets import QApplication, QMainWindow
 
@@ -210,7 +210,11 @@ class MainWindow(QMainWindow):
         self.view.stop_response.clicked.connect(self.cancel_response)
         self.view.speech_requested.connect(self.toggle_speech)
         self.view.new_chat.clicked.connect(self.new_chat)
-        self.view.search.textChanged.connect(self.refresh_history)
+        self.search_timer = QTimer(self)
+        self.search_timer.setSingleShot(True)
+        self.search_timer.setInterval(150)
+        self.search_timer.timeout.connect(self.refresh_history)
+        self.view.search.textChanged.connect(lambda _: self.search_timer.start())
         self.view.history.itemClicked.connect(self.select_chat)
         self.view.history.itemActivated.connect(self.select_chat)
         self.view.memory.clicked.connect(self.request_memories)
@@ -231,6 +235,7 @@ class MainWindow(QMainWindow):
             self.view.set_status("Готов", ready=True)
 
     def refresh_history(self):
+        self.search_timer.stop()
         if self.initialized and not self.closing:
             self.search_requested.emit(self.view.search.text())
 

@@ -68,6 +68,9 @@ class OllamaStream:
 
     def _read(self, lines, *, agent=False):
         content, thinking, calls = [], [], []
+        if not agent:
+            # При остановке возвращаем те же фрагменты, которые ушли в окно.
+            self._partial = content
         for line in lines:
             self.check()
             if not line.strip():
@@ -90,7 +93,6 @@ class OllamaStream:
             if text:
                 content.append(text)
                 if not agent:
-                    self._partial.append(text)
                     self.delta("content", text)
             calls.extend(message.get("tool_calls") or [])
             if part.get("done"):

@@ -66,11 +66,12 @@ def describe_element(element):
 
 def inspect_page(page):
     snapshot = page.evaluate_handle(_SNAPSHOT)
-    data = snapshot.get_property("data")
-    nodes = snapshot.get_property("nodes")
+    # Считываем оба свойства за одно обращение к браузеру.
+    properties = {}
     try:
-        result = data.json_value()
-        handles = nodes.get_properties()
+        properties = snapshot.get_properties()
+        result = properties["data"].json_value()
+        handles = properties["nodes"].get_properties()
         targets = {}
         for item in result.get("elements", []):
             key = str(item["id"])
@@ -79,6 +80,6 @@ def inspect_page(page):
             item.pop("href")
         return result, targets
     finally:
-        nodes.dispose()
-        data.dispose()
+        for value in properties.values():
+            value.dispose()
         snapshot.dispose()

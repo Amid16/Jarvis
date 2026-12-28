@@ -1,2 +1,9 @@
-# Личная переписка JARVIS и служебные файлы SQLite
-/data/database/chats.db*
+# Личные данные, резервные копии и локальные модели
+/data/database/*.db*
+/data/models/
+/workspace/_backup/
+
+# Локальная среда Python
+/.venv/
+__pycache__/
+*.py[cod]

@@ -74,11 +74,14 @@ class ActionContext:
         newest = range(len(self.entries) - 1, -1, -1)
         priority = []
         if names:
-            priority = [i for i in newest
-                        if names.intersection(FILE_NAME.findall(self.entries[i].casefold()))]
+            for i in newest:
+                if names.intersection(FILE_NAME.findall(self.entries[i].casefold())):
+                    priority.append(i)
+                    if len(priority) == MAX_ACTIONS:
+                        break
         selected = {}
         remaining = MAX_CONTEXT_CHARS
-        for i in priority[:MAX_ACTIONS] + list(newest[:MAX_ACTIONS]):
+        for i in priority + list(newest[:MAX_ACTIONS]):
             if i in selected:
                 continue
             line = json.dumps(self.entries[i], ensure_ascii=False)

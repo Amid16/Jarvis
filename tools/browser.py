@@ -271,7 +271,18 @@ class BrowserSession:
                 page.go_back(wait_until="domcontentloaded")
             else:
                 self._progress("Прокручиваю страницу")
-                page.evaluate("d => window.scrollBy(0, d * innerHeight * 0.8)", 1 if action == "scroll_down" else -1)
+                # Ждём отрисовку новой области вместо фиксированной паузы.
+                page.evaluate("""d => new Promise(resolve => {
+                    window.scrollBy({top: d * innerHeight * 0.8, behavior: 'instant'});
+                    if (document.hidden) return resolve();
+                    const fallback = setTimeout(resolve, 400);
+                    requestAnimationFrame(() => requestAnimationFrame(() => {
+                        clearTimeout(fallback);
+                        resolve();
+                    }));
+                })""", 1 if action == "scroll_down" else -1)
+                self.gate.check()
+                return self._read(self._page())
         else:
             return "Неизвестное действие браузера."
         # Даём отрисоваться меню, результатам поиска или новой вкладке.

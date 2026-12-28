@@ -16,6 +16,7 @@
 import sqlite3
 import threading
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -95,7 +96,11 @@ class Jarvis:
         self._closed = False
 
         self._analysis_due = False
-        self._analysis_running = False
+        self._memory_worker = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="jarvis-memory")
+            if background_memory else None
+        )
+        self._last_analysis = None
         self._pending_forget = None
 
         self._tts = None
@@ -200,7 +205,7 @@ class Jarvis:
         if self._closed:
             return Reply("JARVIS уже завершил работу.", kind="error")
 
-        if not self._acquire():
+        if not self._lock.acquire(blocking=False):
             return Reply(
                 "JARVIS ещё занят предыдущим запросом. Подожди немного.",
                 kind="busy"
@@ -210,8 +215,7 @@ class Jarvis:
 
         try:
             try:
-                # Если новый запрос обогнал фоновый поток, сначала обрабатываем
-                # уже готовую восьмёрку, пока окно анализа не сдвинулось.
+                # В консоли анализ мог остаться до следующего запроса.
                 if self._analysis_due:
                     self.run_pending_analysis()
                 reply = self._handle(text)
@@ -219,24 +223,12 @@ class Jarvis:
                 emit("error", f"Необработанная ошибка: {error}", level="error")
                 reply = Reply(f"Что-то пошло не так: {error}", kind="error")
             self._save_turn(text, reply)
+            if self._analysis_due and self.background_memory:
+                self.run_pending_analysis()
             return reply
         finally:
             self._lock.release()
             self._end_work()
-
-            if self._analysis_due and self.background_memory:
-                self._start_background_analysis()
-
-    def _acquire(self) -> bool:
-        if self._lock.acquire(blocking=False):
-            return True
-
-        if self._analysis_running:
-            # Идёт сохранение в память — оно скоро закончится, ждём.
-            self._lock.acquire()
-            return True
-
-        return False
 
     def _handle(self, text: str) -> Reply:
         lower = text.lower()
@@ -304,7 +296,7 @@ class Jarvis:
 
     def _search_memory(self, query: str) -> list[str]:
         """Вызывается только по явному запросу search_memory от чат-модели."""
-        candidates = self.memory.search(query, limit=10)
+        candidates = self._get_memory().search(query, limit=10)
         return select_relevant_facts(query, candidates)
 
     def _explain_error(self, error: Exception) -> str:
@@ -333,7 +325,7 @@ class Jarvis:
                 kind="command"
             )
 
-        self.memory.remember(memory_text)
+        self._get_memory().remember(memory_text)
 
         return Reply("Запомнил.", kind="command")
 
@@ -344,7 +336,7 @@ class Jarvis:
                 kind="command"
             )
 
-        memories = self.memory.search(search_text)
+        memories = self._get_memory().search(search_text)
 
         if not memories:
             return Reply("Ничего не нашёл в памяти.", kind="command")
@@ -354,7 +346,7 @@ class Jarvis:
         return Reply(f"Нашёл в памяти:\n{lines}", kind="command")
 
     def _cmd_show_memory(self) -> Reply:
-        memories = self.memory.get_all()
+        memories = self._get_memory().get_all()
 
         if not memories:
             return Reply("Долговременная память пуста.", kind="command")
@@ -378,7 +370,7 @@ class Jarvis:
                 kind="command"
             )
 
-        if self.memory.delete(memory_id):
+        if self._get_memory().delete(memory_id):
             return Reply(
                 f"Воспоминание [{memory_id}] удалено.",
                 kind="command"
@@ -396,7 +388,7 @@ class Jarvis:
                 kind="command"
             )
 
-        candidates = self.memory.find_forget_candidates(query, limit=5)
+        candidates = self._get_memory().find_forget_candidates(query, limit=5)
 
         if not candidates:
             return Reply(
@@ -404,7 +396,7 @@ class Jarvis:
                 kind="command"
             )
 
-        selected_ids = self.memory.select_forget_candidates(
+        selected_ids = self._get_memory().select_forget_candidates(
             query,
             candidates
         )
@@ -435,7 +427,7 @@ class Jarvis:
             deleted = 0
 
             for item in self._pending_forget:
-                if self.memory.delete(item[0]):
+                if self._get_memory().delete(item[0]):
                     deleted += 1
 
             self._pending_forget = None
@@ -457,17 +449,17 @@ class Jarvis:
         with self._lock:
             return [
                 MemoryItem(item[0], item[1], item[2])
-                for item in self.memory.get_all()
+                for item in self._get_memory().get_all()
             ]
 
     def remember(self, text: str) -> str:
         """Сохраняет факт напрямую. Возвращает NEW, UPDATE или DUPLICATE."""
         with self._lock:
-            return self.memory.remember(text)
+            return self._get_memory().remember(text)
 
     def delete_memory(self, memory_id: int) -> bool:
         with self._lock:
-            return bool(self.memory.delete(memory_id))
+            return bool(self._get_memory().delete(memory_id))
 
     # ------------------------------------------------------------------
     # Анализ диалога для долговременной памяти
@@ -486,34 +478,30 @@ class Jarvis:
             if self._closed or not self._analysis_due:
                 return
 
+            # Под блокировкой чата только снимаем копию. Анализ не читает
+            # активный чат, который за это время может уже смениться.
+            recent = self.conversation.messages[-MEMORY_DIALOG_WINDOW:]
+            dialog_text = "\n".join(
+                f"{message['role'].capitalize()}: {message['content']}"
+                for message in recent if message["role"] in ("user", "assistant")
+            )
+            self._analysis_due = False
             self._begin_work()
-            self._analysis_running = True
+            emit("status", "memory")
+            if self._memory_worker is None:
+                self._analyze_dialog(dialog_text)
+            else:
+                self._last_analysis = self._memory_worker.submit(self._analyze_dialog, dialog_text)
 
-            try:
-                self._analyze_dialog()
-            finally:
-                self._analysis_running = False
-                self._analysis_due = False
-                self._end_work()
+    def _get_memory(self):
+        # Один исполнитель сохраняет снимки по порядку. Только операции
+        # с этой же базой должны ждать его, история и чат независимы.
+        if self._last_analysis is not None:
+            self._last_analysis.result()
+            self._last_analysis = None
+        return self.memory
 
-    def _start_background_analysis(self):
-        threading.Thread(
-            target=self.run_pending_analysis,
-            name="jarvis-memory",
-            daemon=True
-        ).start()
-
-    def _analyze_dialog(self):
-        # В conversation есть только системные сообщения и исходные пары
-        # вопрос/ответ. Временные результаты инструментов туда не попадают.
-        recent = self.conversation.messages[-MEMORY_DIALOG_WINDOW:]
-        dialog_text = "\n".join(
-            f"{message['role'].capitalize()}: {message['content']}"
-            for message in recent if message["role"] in ("user", "assistant")
-        )
-
-        emit("status", "memory")
-
+    def _analyze_dialog(self, dialog_text):
         try:
             self.memory.process_dialog(dialog_text)
         except Exception as error:
@@ -522,6 +510,8 @@ class Jarvis:
                 f"Анализ диалога не удался: {error}",
                 level="warning"
             )
+        finally:
+            self._end_work()
 
     # ------------------------------------------------------------------
     # Новый чат и завершение
@@ -550,6 +540,8 @@ class Jarvis:
             self.stop_speaking()
             self.cancel_listening()
 
+            if self._memory_worker is not None:
+                self._memory_worker.shutdown(wait=True)
             self.memory.close()
             self.history.close()
             self._closed = True

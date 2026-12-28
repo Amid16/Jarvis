@@ -40,28 +40,23 @@ class Conversation:
         окне, которое открыто часами) не переполнил контекст модели и
         не вытеснил из него системный промпт.
         """
-        system = [m for m in self.messages if m["role"] == "system"]
-        rest = [m for m in self.messages if m["role"] != "system"]
-
-        kept = []
+        # Системные инструкции всегда в начале. В длинном чате обходим
+        # только хвост, который действительно войдёт в запрос.
+        prefix = 0
+        while prefix < len(self.messages) and self.messages[prefix]["role"] == "system":
+            prefix += 1
+        start = len(self.messages)
         total = 0
-
-        for message in reversed(rest):
-            size = len(message["content"])
-
-            if kept and total + size > max_chars:
+        while start > prefix:
+            size = len(self.messages[start - 1]["content"])
+            if start < len(self.messages) and total + size > max_chars:
                 break
-
-            kept.append(message)
+            start -= 1
             total += size
 
-        kept.reverse()
-
-        # Разговор не должен начинаться с ответа без вопроса.
-        while len(kept) > 1 and kept[0]["role"] != "user":
-            kept.pop(0)
-
-        return system + kept
+        if start + 1 < len(self.messages) and self.messages[start]["role"] != "user":
+            start += 1
+        return self.messages[:prefix] + self.messages[start:]
 
     def clear(self):
         self.messages.clear()

@@ -1,8 +1,6 @@
 import io
 import os
 
-from PIL import Image, ImageOps
-
 from config import WORKSPACE_DIR
 from tools.workspace import (
     BACKUP_DIR_NAME,
@@ -22,6 +20,8 @@ IMAGE_EXTENSIONS = NATIVE_EXTENSIONS | CONVERTIBLE_EXTENSIONS
 
 
 def _available_images(limit: int = 15) -> list:
+    if limit <= 0:
+        return []
     names = []
 
     for folder, subfolders, files in os.walk(os.path.abspath(WORKSPACE_DIR)):
@@ -35,7 +35,9 @@ def _available_images(limit: int = 15) -> list:
                     relative_to_workspace(os.path.join(folder, name))
                 )
 
-    return names[:limit]
+                if len(names) == limit:
+                    return names
+    return names
 
 
 def find_image(relative_path: str) -> str:
@@ -59,9 +61,9 @@ def find_image(relative_path: str) -> str:
             name_stem, name_extension = os.path.splitext(name)
 
             if (
-                os.path.isfile(full_path)
-                and name_stem.casefold() == stem
+                name_stem.casefold() == stem
                 and name_extension.lower() in IMAGE_EXTENSIONS
+                and os.path.isfile(full_path)
             ):
                 matches.append(full_path)
 
@@ -90,6 +92,17 @@ def find_image(relative_path: str) -> str:
     )
 
 
+def _image_extension(path: str) -> str:
+    extension = os.path.splitext(path)[1].lower()
+
+    if extension not in IMAGE_EXTENSIONS:
+        raise ValueError(
+            f"Формат картинки '{extension or 'без расширения'}' не "
+            f"поддерживается. Подходят: PNG, JPG, GIF, BMP, TIFF, WEBP."
+        )
+    return extension
+
+
 def prepare_image(path: str):
     """
     Открывает картинку и возвращает (что_вставлять, ширина, высота).
@@ -97,14 +110,9 @@ def prepare_image(path: str):
     преобразовать (webp или фото, снятое "боком" на телефон), — поток
     в памяти. Сам файл в workspace мы никогда не меняем.
     """
-    extension = os.path.splitext(path)[1].lower()
+    from PIL import Image, ImageOps
 
-    if extension not in NATIVE_EXTENSIONS | CONVERTIBLE_EXTENSIONS:
-        raise ValueError(
-            f"Формат картинки '{extension or 'без расширения'}' не "
-            f"поддерживается. Подходят: PNG, JPG, GIF, BMP, TIFF, WEBP."
-        )
-
+    extension = _image_extension(path)
     try:
         with Image.open(path) as image:
             orientation = image.getexif().get(0x0112, 1)
@@ -137,10 +145,15 @@ def check_image_file(image: str):
     Проверяет заранее, что картинка лежит в workspace и открывается.
     Возвращает текст проблемы или None, если всё в порядке.
     """
+    from PIL import Image
+
     try:
         path = find_image(image)
-        prepare_image(path)
-    except (ValueError, FileNotFoundError) as error:
+        _image_extension(path)
+        # Заголовок проверяем сразу, поворот и конвертацию делаем при вставке.
+        with Image.open(path) as source:
+            source.verify()
+    except (ValueError, OSError, SyntaxError) as error:
         return str(error)
 
     return None

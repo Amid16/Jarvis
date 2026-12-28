@@ -68,14 +68,18 @@ class ChatHistory:
         params = ()
         if query:
             condition = """
-                HAVING MAX(instr(fold(question), ?) OR instr(fold(answer), ?)
-                           OR instr(note_text(notes), ?)) > 0
+                AND (instr(fold(t.question), ?) OR instr(fold(t.answer), ?)
+                     OR (t.notes <> '[]' AND instr(note_text(t.notes), ?)))
             """
             params = (query, query, query)
+        # EXISTS завершает поиск после первого совпадения. Порядок задаёт
+        # последняя реплика всего чата, даже если нашлась только первая.
         return self.db.execute("""
-            SELECT c.id, c.title FROM chats c JOIN turns t ON t.chat_id=c.id
-            GROUP BY c.id
-        """ + condition + " ORDER BY MAX(t.id) DESC", params).fetchall()
+            SELECT c.id, c.title FROM chats c
+            WHERE EXISTS (SELECT 1 FROM turns t WHERE t.chat_id=c.id
+        """ + condition + """)
+            ORDER BY (SELECT MAX(last.id) FROM turns last WHERE last.chat_id=c.id) DESC
+        """, params).fetchall()
 
     def _mark_active(self, chat_id):
         self.db.execute("""

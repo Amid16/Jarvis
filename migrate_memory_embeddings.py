@@ -1,44 +1,30 @@
+"""Достраивает только отсутствующие векторы в локальной базе памяти."""
+
 import json
 
 from memory.database import Database
 
 
-database = Database()
+def migrate(database: Database) -> int:
+    connection = database.connection
+    missing = connection.execute(
+        "SELECT id, content FROM memories WHERE embedding IS NULL ORDER BY id"
+    ).fetchall()
+    updated = 0
+    for memory_id, content in missing:
+        # Пока отвечает Ollama, не блокируем запись из окна или консоли.
+        embedding = database.embedding_provider.embed(content)
+        with connection:
+            updated += connection.execute(
+                "UPDATE memories SET embedding=? WHERE id=? AND content=? AND embedding IS NULL",
+                (json.dumps(embedding), memory_id, content),
+            ).rowcount
+    return updated
 
-memories = database.get_memories()
 
-updated = 0
-
-for memory_id, content, created_at in memories:
-    cursor = database.connection.cursor()
-
-    cursor.execute(
-        "SELECT embedding FROM memories WHERE id = ?",
-        (memory_id,)
-    )
-
-    embedding_json = cursor.fetchone()[0]
-
-    if embedding_json is not None:
-        continue
-
-    embedding = database.embedding_provider.embed(content)
-
-    embedding_json = json.dumps(embedding)
-
-    cursor.execute(
-        """
-        UPDATE memories
-        SET embedding = ?
-        WHERE id = ?
-        """,
-        (embedding_json, memory_id)
-    )
-
-    updated += 1
-
-database.connection.commit()
-
-print(f"Обновлено воспоминаний: {updated}")
-
-database.close()
+if __name__ == "__main__":
+    database = Database()
+    try:
+        print(f"Обновлено воспоминаний: {migrate(database)}")
+    finally:
+        database.close()

@@ -1,5 +1,6 @@
 """Окно чата. Работа с ядром и потоком находится в корневом ui.py."""
 
+from functools import lru_cache
 from math import ceil
 
 from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
@@ -48,6 +49,7 @@ PATHS = {
 }
 
 
+@lru_cache(maxsize=64)
 def icon(name, color="#eeeeee"):
     stroke = {"more": 3, "send": 2.2, "logo": 1.5}.get(name, 1.8)
     fill = color if name == "stop" else "none"
@@ -306,6 +308,8 @@ class Answer(QWidget):
 class ChatView(QWidget):
     """Отображение и действия пользователя. Ядро не зависит от Qt."""
 
+    HISTORY_PAGE_SIZE = 60
+
     speech_requested = pyqtSignal(object, str)
 
     def __init__(self, user_name):
@@ -449,6 +453,7 @@ class ChatView(QWidget):
         self.scroll.setWidget(page)
         bar = self.scroll.verticalScrollBar()
         self._follow = True
+        self._history_distance = None
         bar.rangeChanged.connect(self._scroll_if_following)
         bar.valueChanged.connect(self._track_scroll)
         main.addWidget(self.scroll, 20)
@@ -578,15 +583,52 @@ class ChatView(QWidget):
         while self.messages.count():
             self.messages.takeAt(0).widget().deleteLater()
         self.set_empty(not messages)
-        for role, text in messages:
-            self.append_message(role, text)
+        # Текст остаётся доступен целиком. Виджеты создаём по мере чтения.
+        self._history_distance = None
+        self._earlier = list(messages)
+        self.older_button = None
+        self._follow = True
+        self._add_history_page()
+        self._scroll_if_following()
+
+    def _add_history_page(self):
+        start = max(0, len(self._earlier) - self.HISTORY_PAGE_SIZE)
+        while start and self._earlier[start][0] != "user":
+            start -= 1
+        if start and self.older_button is None:
+            self.older_button = QPushButton("Показать предыдущие сообщения")
+            self.older_button.setFixedHeight(36)
+            self.older_button.clicked.connect(self._load_earlier)
+            self.messages.insertWidget(0, self.older_button)
+        elif not start and self.older_button is not None:
+            self.messages.removeWidget(self.older_button)
+            self.older_button.hide()
+            self.older_button.deleteLater()
+            self.older_button = None
+
+        offset = 1 if start else 0
+        for index, (role, text) in enumerate(self._earlier[start:], offset):
+            self.messages.insertWidget(index, self._message_widget(role, text))
+        del self._earlier[start:]
+
+    def _load_earlier(self):
+        # Оставляем на экране то же сообщение после вставки сверху.
+        bar = self.scroll.verticalScrollBar()
+        self._history_distance = bar.maximum() - bar.value()
+        self._follow = False
+        self._add_history_page()
 
     def append_message(self, role, text):
         self.set_empty(False)
+        self.messages.addWidget(self._message_widget(role, text))
+        self._follow = True
+        self._scroll_if_following()
+
+    def _message_widget(self, role, text):
         if role == "note":
             note = label(text, "note")
             note.setWordWrap(True)
-            self.messages.addWidget(note)
+            return note
         elif role == "user":
             line = QWidget(self.transcript)
             line.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
@@ -596,13 +638,11 @@ class ChatView(QWidget):
             width = max(message.fontMetrics().horizontalAdvance(s) for s in text.split("\n"))
             message.setMaximumWidth(width + 39)
             row.addWidget(message, 4)
-            self.messages.addWidget(line)
+            return line
         else:
             answer = Answer(self)
             answer.finish(role, text)
-            self.messages.addWidget(answer)
-        self._follow = True
-        self._scroll_if_following()
+            return answer
 
     def set_generating(self, active):
         self.send.setVisible(not active)
@@ -628,12 +668,19 @@ class ChatView(QWidget):
             self.append_message("note", "Ответ остановлен.")
 
     def _track_scroll(self, value):
-        self._follow = value >= self.scroll.verticalScrollBar().maximum() - 2
+        bar = self.scroll.verticalScrollBar()
+        if self._history_distance != bar.maximum() - value:
+            self._history_distance = None
+        self._follow = value >= bar.maximum() - 2
 
     def _scroll_if_following(self):
         bar = self.scroll.verticalScrollBar()
         if self._follow:
+            self._history_distance = None
             bar.setValue(bar.maximum())
+        elif self._history_distance is not None:
+            # Qt может уточнять высоту несколько раз после разбора Markdown.
+            bar.setValue(bar.maximum() - self._history_distance)
 
     def _copy(self, copy, text):
         QApplication.clipboard().setText(text)

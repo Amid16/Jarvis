@@ -1,12 +1,11 @@
-import requests
-
-
 class EmbeddingProvider:
     def __init__(self, model: str = "nomic-embed-text"):
         self.model = model
         self.url = "http://localhost:11434/api/embed"
 
     def embed(self, text: str):
+        import requests
+
         response = requests.post(
             self.url,
             json={

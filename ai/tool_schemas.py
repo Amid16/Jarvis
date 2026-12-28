@@ -1,0 +1,110 @@
+"""Схемы для Ollama. Правила выбора инструментов находятся в системных промптах."""
+
+
+def _tool(name, description, properties, *required):
+    params = {"type": "object", "properties": properties}
+    if required:
+        params["required"] = list(required)
+    return {
+        "type": "function",
+        "function": {"name": name, "description": description, "parameters": params},
+    }
+
+
+def _text(description):
+    return {"type": "string", "description": description}
+
+
+WEB_SEARCH_TOOL = _tool(
+    "web_search", "Поиск актуальных сведений в интернете. Возвращает фрагменты со ссылками.",
+    {"query": _text("Краткий публичный запрос")}, "query",
+)
+SEARCH_MEMORY_TOOL = _tool(
+    "search_memory", "Найти недостающий личный факт в долговременной памяти.",
+    {"query": _text("Тема в нескольких словах по-русски")}, "query",
+)
+RUN_AGENT_TOOL = _tool(
+    "run_agent", "Работа в workspace. Создать Word, Excel, PowerPoint, Python-файл или черновик навыка, "
+    "вставить картинку, показать список или переименовать файл. Поиск выполняй сам.",
+    {"task": _text("Полная задача на русском с именами, форматом, содержанием и уточнениями.")}, "task",
+)
+BROWSER_TOOL = _tool(
+    "browser", "Один шаг в видимом Chrome. read читает вкладку, open открывает сайт, "
+    "click нажимает элемент, fill заполняет поле, enter нажимает Enter, "
+    "handoff передаёт управление для ручного входа.",
+    {
+        "action": {"type": "string", "enum": [
+            "open", "read", "click", "fill", "enter", "scroll_down", "scroll_up", "back", "handoff"
+        ]},
+        "url": _text("HTTPS-адрес для open"),
+        "element": {"type": "integer", "description": "id из последнего снимка"},
+        "text": _text("Текст для fill"),
+    }, "action",
+)
+
+_OVERWRITE = {"type": "boolean", "description": "true только при явном разрешении на перезапись"}
+_POSITION = {
+    "type": "string", "enum": ["right", "left", "bottom", "full"],
+    "description": "По умолчанию right. full — фон всего слайда.",
+}
+_SLIDE = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "bullets": {"type": "array", "items": {"type": "string"}},
+        "title_color": _text("Цвет заголовка"),
+        "bullet_color": _text("Цвет текста"),
+        "bg_color": _text("Фон этого слайда"),
+        "font_size": {"type": "number", "description": "Размер текста в pt"},
+        "image": _text("Путь к картинке внутри workspace"),
+        "image_position": _POSITION,
+    },
+}
+
+TOOLS = [
+    WEB_SEARCH_TOOL,
+    _tool("create_docx", "Создать документ Word.", {
+        "filename": _text("Имя .docx"),
+        "title": _text("Заголовок"),
+        "content": _text("Весь текст. Разделяй абзацы пустой строкой. Метка картинки [[image: файл | подпись]]."),
+        "overwrite": _OVERWRITE,
+    }, "filename", "content"),
+    _tool("create_xlsx", "Создать таблицу Excel.", {
+        "filename": _text("Имя .xlsx"),
+        "sheet_title": _text("Название листа"),
+        "rows": {"type": "array", "items": {"type": "array", "items": {}},
+                 "description": "Строки значений, первая обычно содержит заголовки."},
+        "overwrite": _OVERWRITE,
+    }, "filename", "rows"),
+    _tool("create_pptx", "Создать PowerPoint. Цвета HEX без #, например FFFFFF. На тёмном фоне задай светлый текст.", {
+        "filename": _text("Имя .pptx"),
+        "background_color": _text("Общий фон"),
+        "slides": {"type": "array", "items": _SLIDE},
+        "overwrite": _OVERWRITE,
+    }, "filename", "slides"),
+    _tool("write_python_file", "Сохранить Python-код без запуска.", {
+        "filename": _text("Имя .py"), "code": _text("Полный код"), "overwrite": _OVERWRITE,
+    }, "filename", "code"),
+    _tool("draft_skill", "Сохранить черновик нового инструмента без подключения и запуска.", {
+        "filename": _text("Имя черновика"), "code": _text("Код"), "description": _text("Назначение"),
+    }, "filename", "code", "description"),
+    _tool("list_workspace_files", "Показать файлы workspace и уточнить их имена.", {
+        "subfolder": _text("Подпапка"),
+        "only_images": {"type": "boolean", "description": "Показать только изображения"},
+    }),
+    _tool("add_image_to_pptx", "Вставить изображение в готовую презентацию с резервной копией.", {
+        "filename": _text("Имя .pptx"), "image": _text("Файл картинки"),
+        "slide_number": {"type": "integer", "description": "Номер слайда от 1"},
+        "position": _POSITION,
+        "replace_existing": {"type": "boolean", "description": "Заменить картинки на этом слайде"},
+    }, "filename", "slide_number", "image"),
+    _tool("add_image_to_docx", "Вставить изображение в готовый документ Word с резервной копией.", {
+        "filename": _text("Имя .docx"), "image": _text("Файл картинки"),
+        "position": {"type": "string", "enum": ["start", "end"], "description": "По умолчанию end"},
+        "after_text": _text("Фраза из абзаца перед картинкой. Приоритет выше position."),
+        "caption": _text("Подпись"), "width_cm": {"type": "number"},
+    }, "filename", "image"),
+    _tool("rename_workspace_file", "Переименовать файл, сохранив расширение. Без замены другого файла.", {
+        "filename": _text("Текущее имя"), "new_name": _text("Новое имя"),
+    }, "filename", "new_name"),
+]

@@ -1,11 +1,10 @@
+import json
 import sqlite3
 from pathlib import Path
-import json
-from memory.embeddings import EmbeddingProvider
-from memory.similarity import cosine_similarity
-
 
 from config import BASE_DIR
+from memory.embeddings import EmbeddingProvider
+from memory.search import MemorySearch
 
 # Путь считается от папки проекта, а не от папки, из которой запустили
 # программу: иначе окно, запущенное ярлыком или из IDE, создало бы
@@ -18,15 +17,15 @@ DATABASE_PATH = DATABASE_DIR / "jarvis.db"
 
 class Database:
     def __init__(self):
-        # check_same_thread=False: в окне память используется из рабочего
-        # потока, а не из того, где создана база. Одновременных обращений
-        # нет — ядро (core/jarvis.py) обрабатывает один запрос за раз.
+        # Фоновый анализ и команды выполняются в разных потоках.
+        # Ядро ставит операции с памятью в очередь и ждёт её перед командами.
         self.connection = sqlite3.connect(
             DATABASE_PATH,
             check_same_thread=False
         )
         self.embedding_provider = EmbeddingProvider()
         self._create_tables()
+        self.search_engine = MemorySearch(self)
 
     def _create_tables(self):
         cursor = self.connection.cursor()
@@ -48,10 +47,17 @@ class Database:
                 "ALTER TABLE memories ADD COLUMN embedding TEXT"
             )
 
+        cursor.execute("CREATE INDEX IF NOT EXISTS memories_by_content ON memories(content)")
         self.connection.commit()
 
-    def add_memory(self, content: str):
-        embedding = self.embedding_provider.embed(content)
+    def contains(self, content: str) -> bool:
+        return self.connection.execute(
+            "SELECT 1 FROM memories WHERE content=? LIMIT 1", (content,)
+        ).fetchone() is not None
+
+    def add_memory(self, content: str, *, embedding=None):
+        if embedding is None:
+            embedding = self.embedding_provider.embed(content)
 
         embedding_json = json.dumps(embedding)
 
@@ -124,43 +130,7 @@ class Database:
         return cursor.fetchall()
 
     def semantic_search_memories(self, query: str, limit: int = 5):
-        query_embedding = self.embedding_provider.embed(query)
-
-        cursor = self.connection.cursor()
-
-        cursor.execute("""
-            SELECT id, content, embedding, created_at
-            FROM memories
-            WHERE embedding IS NOT NULL
-        """)
-
-        memories = cursor.fetchall()
-
-        results = []
-
-        for memory_id, content, embedding_json, created_at in memories:
-            memory_embedding = json.loads(embedding_json)
-
-            similarity = cosine_similarity(
-                query_embedding,
-                memory_embedding
-            )
-
-            results.append(
-                (
-                    memory_id,
-                    content,
-                    created_at,
-                    similarity
-                )
-            )
-
-        results.sort(
-            key=lambda item: item[3],
-            reverse=True
-        )
-
-        return results[:limit]
+        return self.search_engine.search(query, limit)
 
     def delete_memory(self, memory_id: int):
         cursor = self.connection.cursor()
@@ -177,8 +147,9 @@ class Database:
 
         return cursor.rowcount > 0
 
-    def update_memory(self, memory_id: int, content: str):
-        embedding = self.embedding_provider.embed(content)
+    def update_memory(self, memory_id: int, content: str, *, embedding=None):
+        if embedding is None:
+            embedding = self.embedding_provider.embed(content)
         embedding_json = json.dumps(embedding)
 
         cursor = self.connection.cursor()

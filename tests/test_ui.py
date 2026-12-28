@@ -53,6 +53,30 @@ class ChatTest(unittest.TestCase):
         QTest.keyClick(self.view.line, Qt.Key.Key_Return)
         self.wait_for(self.view.line.isEnabled)
 
+    def test_long_chat_loads_in_pages_without_losing_position(self):
+        size = self.view.HISTORY_PAGE_SIZE
+        messages = [("user" if i % 2 == 0 else "assistant", str(i)) for i in range(size * 2 + 8)]
+        self.view.show_chat(messages)
+        bar = self.view.scroll.verticalScrollBar()
+        QTest.qWait(70)
+        self.assertEqual(self.view.messages.count(), size + 1)
+        self.assertEqual(bar.value(), bar.maximum())
+        for remaining in (8, 0):
+            bar.setValue(0)
+            previous = bar.maximum()
+            self.view.older_button.click()
+            self.wait_for(lambda: bar.maximum() > previous)
+            QTest.qWait(40)
+            self.assertEqual(bar.maximum() - bar.value(), previous)
+            self.assertEqual(len(self.view._earlier), remaining)
+        self.assertIsNone(self.view.older_button)
+        self.assertEqual(self.view.messages.count(), len(messages))
+        for index, (_, text) in enumerate(messages):
+            widget = self.view.messages.itemAt(index).widget()
+            self.assertEqual(widget.findChild(Message).toPlainText(), text)
+        self.view.show_chat([])
+        self.assertEqual(self.view.messages.count(), 0)
+
     def test_composer_and_copy(self):
         self.assertIsInstance(self.window.centralWidget(), ChatView)
         self.assertFalse(self.view.send.isEnabled())

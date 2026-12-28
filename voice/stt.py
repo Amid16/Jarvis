@@ -85,7 +85,8 @@ class SpeechToText:
         if not frames:
             return ""
 
-        audio = np.concatenate(frames, axis=0).flatten()
+        audio = np.concatenate(frames, axis=0).reshape(-1)
+        del frames
 
         emit("stt", "Распознаю...")
 
