@@ -1,0 +1,116 @@
+"""Проверки окна без реальных запросов к Ollama, микрофона и базы пользователя."""
+
+import os
+import unittest
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QDialog, QPushButton, QTextBrowser
+
+from UI.ui import ChatView, Message
+from ui import MainWindow
+
+
+class ChatTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.enterContext(patch("memory.database.DATABASE_PATH", ":memory:"))
+        self.enterContext(patch("memory.embeddings.EmbeddingProvider.embed", return_value=[1.0]))
+        self.enterContext(patch("memory.decision.MemoryDecision.extract_facts", return_value=[]))
+        self.chat = self.enterContext(patch("ai.ollama.OllamaProvider.chat", return_value="**Ответ**"))
+        self.window = MainWindow()
+        self.addCleanup(self.close_window)
+        self.view = self.window.view
+        self.window.show()
+        self.wait_for(lambda: self.window.initialized)
+
+    def wait_for(self, condition):
+        for _ in range(200):
+            QTest.qWait(10)
+            if condition():
+                return
+        self.fail("Окно не завершило операцию")
+
+    def close_window(self):
+        self.window.close()
+        self.wait_for(lambda: not self.window.thread.isRunning())
+
+    def send(self, text):
+        self.view.line.setPlainText(text)
+        QTest.keyClick(self.view.line, Qt.Key.Key_Return)
+        self.wait_for(self.view.line.isEnabled)
+
+    def test_composer_and_copy(self):
+        self.assertIsInstance(self.window.centralWidget(), ChatView)
+        self.assertFalse(self.view.send.isEnabled())
+        self.view.line.setPlainText("Вопрос")
+        self.view.line.moveCursor(self.view.line.textCursor().MoveOperation.End)
+        QTest.keyClick(self.view.line, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+        self.assertEqual(self.view.line.toPlainText(), "Вопрос\n")
+        self.chat.assert_not_called()
+        self.view.send.click()
+        self.wait_for(self.view.line.isEnabled)
+        self.assertTrue(self.view.scroll.isVisible())
+        self.assertFalse(self.view.heading.isVisible())
+        self.assertEqual(self.view.findChild(Message, "assistant").toPlainText(), "Ответ")
+        self.view.transcript.findChild(QPushButton).click()
+        self.assertEqual(self.app.clipboard().text(), "**Ответ**")
+
+    def test_history_and_context(self):
+        self.send("Первый вопрос")
+        self.view.line.setPlainText("черновик")
+        self.view.new_chat.click()
+        self.wait_for(self.view.line.isEnabled)
+        self.assertTrue(self.view.heading.isVisible())
+        self.send("Второй вопрос")
+        self.assertNotIn("Первый вопрос", str(self.chat.call_args))
+        self.view.search.setText("первый")
+        self.assertEqual(self.view.history.count(), 1)
+        rect = self.view.history.visualItemRect(self.view.history.item(0))
+        QTest.mouseClick(self.view.history.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+        self.wait_for(self.view.line.isEnabled)
+        self.assertEqual(self.view.line.toPlainText(), "черновик")
+        self.send("Продолжи")
+        self.assertIn("Первый вопрос", str(self.chat.call_args))
+        self.assertNotIn("Второй вопрос", str(self.chat.call_args))
+
+    def test_memory(self):
+        self.send("запомни: Тестовый факт")
+        self.view.memory.click()
+        self.wait_for(lambda: self.view.findChild(QDialog) is not None)
+        dialog = self.view.findChild(QDialog)
+        self.assertIn("Тестовый факт", dialog.findChild(QTextBrowser).toPlainText())
+        dialog.close()
+        self.chat.assert_not_called()
+
+    def test_dictation_inserts_text_without_sending(self):
+        with patch("core.jarvis.Jarvis.start_listening"), \
+             patch("core.jarvis.Jarvis.stop_listening", return_value="Тест"):
+            self.view.mic.click()
+            self.wait_for(lambda: self.window.recording)
+            self.assertFalse(self.view.send.isEnabled())
+            self.view.mic.click()
+            self.wait_for(self.view.line.isEnabled)
+        self.assertEqual(self.view.line.toPlainText(), "Тест")
+        self.chat.assert_not_called()
+
+    def test_narrow_window_and_long_answer(self):
+        self.window.resize(660, 510)
+        self.chat.return_value = "```python\n" + "пример " * 220 + "\n```"
+        self.send("Тест")
+        self.assertTrue(self.view.sidebar.isHidden())
+        self.view.expand.click()
+        self.assertTrue(self.view.sidebar.isVisible())
+        bar = self.view.scroll.verticalScrollBar()
+        self.wait_for(lambda: bar.maximum() > 0 and bar.value() == bar.maximum())
+        self.assertEqual(self.view.findChild(Message, "assistant").horizontalScrollBar().maximum(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
