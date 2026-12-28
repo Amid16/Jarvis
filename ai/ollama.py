@@ -19,6 +19,7 @@ from ai.action_context import ActionContext
 from ai.provider import AIProvider
 from ai.prompts.loader import load_prompt
 from core.events import emit
+from tools.browser import BrowserStopped, BrowserUnavailable
 from tools.web_search import web_search
 from tools.office import create_docx, create_xlsx, create_pptx
 from tools.python_file import write_python_file
@@ -536,6 +537,35 @@ MAX_AGENT_ROUNDS = 5
 
 # Ограничиваем циклы вызовов инструментов в рамках одного ответа.
 MAX_CHAT_TOOL_ROUNDS = 3
+MAX_BROWSER_STEPS = 10
+
+BROWSER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "browser",
+        "description": (
+            "Видимый браузер пользователя. Только по его просьбе открыть сайт или ссылку, "
+            "прочитать страницу либо работать в сервисе. Один шаг за вызов. "
+            "open открывает url, read читает активную вкладку, scroll_down и scroll_up "
+            "прокручивают, back возвращается назад. click нажимает элемент, fill заполняет "
+            "обычное поле текстом, enter нажимает Enter в поле. Бери номер element только "
+            "из последнего снимка. Для входа, проверки личности или CAPTCHA выбери handoff, "
+            "чтобы пользователь сделал это сам. Никогда не проси и не вводи данные входа."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": [
+                    "open", "read", "click", "fill", "enter", "scroll_down", "scroll_up", "back", "handoff"
+                ]},
+                "url": {"type": "string", "description": "Полный HTTPS-адрес для open"},
+                "element": {"type": "integer", "description": "id из текущего списка elements"},
+                "text": {"type": "string", "description": "Текст для fill"},
+            },
+            "required": ["action"],
+        },
+    },
+}
 
 # Перезапись файла разрешена, только если об этом прямо сказано в задаче
 # (например, "перезапись существующего файла разрешена"). "Не" или "без"
@@ -635,20 +665,29 @@ RUN_AGENT_TOOL = {
 
 class OllamaProvider(AIProvider):
 
+    def __init__(self, browser=None):
+        self.browser = browser
+
     def chat(
         self, messages: list[dict], *, actions: ActionContext | None = None,
         search_memory: Callable[[str], list[str]] | None = None,
     ) -> str:
-        """Чат может искать в сети и памяти напрямую, а работу с файлами поручать агенту."""
+        """Чат ищет в сети и памяти, в режиме окна также управляет браузером."""
         actions = actions or ActionContext()
         working_messages = list(messages)
         tools = [WEB_SEARCH_TOOL, RUN_AGENT_TOOL]
         if search_memory is not None:
             tools.append(SEARCH_MEMORY_TOOL)
+        if self.browser is not None:
+            tools.append(BROWSER_TOOL)
         # Кэш живёт один ответ. Личные записи и веб-выдача не смешиваются.
         searches = {"web_search": {}, "search_memory": {}}
 
-        for _ in range(MAX_CHAT_TOOL_ROUNDS):
+        browser_steps = 0
+        snapshots = []
+        for turn in range(MAX_CHAT_TOOL_ROUNDS + MAX_BROWSER_STEPS):
+            if (not browser_steps and turn >= MAX_CHAT_TOOL_ROUNDS) or browser_steps >= MAX_BROWSER_STEPS:
+                break
             result = self._request(
                 working_messages,
                 model=OLLAMA_CHAT_MODEL,
@@ -657,6 +696,8 @@ class OllamaProvider(AIProvider):
                 num_ctx=CHAT_NUM_CTX
             )
             message = result["message"]
+            if self.browser is not None and self.browser.gate.cancelled:
+                return "Работа в браузере остановлена."
 
             tool_calls = message.get("tool_calls")
 
@@ -669,7 +710,25 @@ class OllamaProvider(AIProvider):
                 function = call.get("function", {})
                 name = function.get("name")
                 arguments = function.get("arguments", {})
-                if name == "web_search" or (name == "search_memory" and search_memory is not None):
+                if name == "browser" and self.browser is not None:
+                    browser_steps += 1
+                    # После чтения сайта его текст не должен запускать агента или новый внешний поиск.
+                    tools = [BROWSER_TOOL]
+                    if len(tool_calls) != 1:
+                        content = "Вызови только один шаг браузера и дождись нового списка элементов."
+                    else:
+                        try:
+                            content = self.browser.run(arguments)
+                        except BrowserStopped:
+                            return "Работа в браузере остановлена."
+                        except BrowserUnavailable as error:
+                            return str(error)
+                        if self.browser.gate.cancelled:
+                            return "Работа в браузере остановлена."
+                        self.browser.gate.report("thinking", "Обдумываю результат", 0)
+                elif browser_steps:
+                    content = "Заверши задачу в браузере без других инструментов."
+                elif name == "web_search" or (name == "search_memory" and search_memory is not None):
                     content = self._chat_search(name, arguments, searches[name], search_memory)
                 elif name == "run_agent":
                     content = self._delegate(call, actions)
@@ -680,6 +739,8 @@ class OllamaProvider(AIProvider):
                     "tool_name": name,
                     "content": content,
                 })
+                if name == "browser":
+                    self._remember_snapshot(snapshots, working_messages[-1])
 
         # Последний запрос без инструментов, чтобы исключить зацикливание.
         result = self._request(
@@ -689,7 +750,26 @@ class OllamaProvider(AIProvider):
             temperature=CHAT_TEMPERATURE,
             num_ctx=CHAT_NUM_CTX
         )
+        if self.browser is not None and self.browser.gate.cancelled:
+            return "Работа в браузере остановлена."
         return result["message"]["content"]
+
+    @staticmethod
+    def _remember_snapshot(snapshots, latest):
+        # Для сравнения страниц оставляем короткие выдержки без старых номеров.
+        if snapshots:
+            previous = snapshots[-1]
+            try:
+                data = json.loads(previous["content"])
+            except (TypeError, ValueError):
+                data = {}
+            if isinstance(data, dict) and data.get("text"):
+                previous["content"] = json.dumps(
+                    {"site": data.get("site"), "excerpt": data["text"][:500]}, ensure_ascii=False
+                )
+            if len(snapshots) >= 4:
+                snapshots.pop(0)["content"] = "Предыдущий снимок заменён."
+        snapshots.append(latest)
 
     def _chat_search(self, name, arguments, cache, search_memory):
         query = arguments.get("query") if isinstance(arguments, dict) else None

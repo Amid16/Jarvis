@@ -8,6 +8,7 @@ from PyQt6.QtGui import (
     QTextOption,
 )
 from PyQt6.QtSvg import QSvgRenderer
+from UI.browser_panel import BrowserPanel
 from PyQt6.QtWidgets import (
     QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
@@ -332,6 +333,8 @@ class ChatView(QWidget):
         brand = label("JARVIS", "brand")
         brand.setFixedHeight(36)
         header.addWidget(brand)
+        self.browser = button("globe", "Открыть браузер для входа на сайты", " Браузер", "tools", 17)
+        header.addWidget(self.browser)
         header.addStretch()
         self.dot = QLabel()
         self.dot.setFixedSize(7, 7)
@@ -339,6 +342,10 @@ class ChatView(QWidget):
         self.status = label("", "status")
         header.addWidget(self.status)
         main.addLayout(header)
+        panel = layout(row=True, margins=(20, 0, 20, 0))
+        self.browser_panel = BrowserPanel()
+        panel.addWidget(self.browser_panel)
+        main.addLayout(panel)
         self.set_status("Загрузка…")
 
     def _build_messages(self, main):
@@ -457,7 +464,7 @@ class ChatView(QWidget):
 
     def _update_controls(self):
         available = not self._busy and not self._recording
-        for widget in (self.new_chat, self.history, self.memory, self.line,
+        for widget in (self.new_chat, self.history, self.memory, self.browser, self.line,
                        self.tools, self.hints, self.attach):
             widget.setEnabled(available)
         self.mic.setEnabled(not self._busy)

@@ -79,10 +79,48 @@ class ChatTest(unittest.TestCase):
         for target in ["file:///tmp/example", "javascript:void(0)", "/go/test", "https://user@host/"]:
             message.anchorClicked.emit(QUrl(target))
         open_url.assert_not_called()
-        rect = message.cursorRect(message.document().find("Доку"))
-        self.assertEqual(message.anchorAt(rect.center()), link)
-        QTest.mouseClick(message.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+        cursor = message.document().find("Доку")
+        self.wait_for(lambda: message.anchorAt(message.cursorRect(cursor).center()) == link)
+        QTest.mouseClick(message.viewport(), Qt.MouseButton.LeftButton, pos=message.cursorRect(cursor).center())
         open_url.assert_called_once_with(QUrl(link))
+
+    def test_browser_manual_start_and_handoff_do_not_block_ui(self):
+        panel = self.view.browser_panel
+        worker = self.window.worker
+        with patch.object(worker.browser, "open_manual") as show:
+            self.view.browser.click()
+            self.wait_for(self.view.line.isEnabled)
+            show.assert_called_once()
+            self.chat.assert_not_called()
+        self.assertTrue(panel.isVisible())
+        self.assertFalse(panel.allow.isVisible())
+
+        def chat(*args, **kwargs):
+            worker.gate.wait("Разрешить сайт?")
+            worker.gate.wait("Войдите на сайте", login=True)
+            return "Готово"
+
+        self.chat.side_effect = chat
+        self.view.line.setPlainText("Прочитай страницу")
+        self.view.send.click()
+        self.wait_for(panel.allow.isVisible)
+        self.assertIn("Разрешить сайт", panel.question.toPlainText())
+        panel.allow.click()
+        self.wait_for(lambda: panel.allow.isVisible() and panel.allow.text() == "Вернуть JARVIS")
+        self.assertFalse(self.view.line.isEnabled())
+        panel.allow.click()
+        self.wait_for(self.view.line.isEnabled)
+        self.assertFalse(panel.running)
+        self.assertEqual(self.view.findChild(Message, "assistant").toPlainText(), "Готово")
+
+    def test_close_wakes_browser_wait(self):
+        gate = self.window.worker.gate
+        self.chat.side_effect = lambda *a, **kw: gate.wait("Войдите", login=True)
+        self.view.line.setPlainText("Открой сайт")
+        self.view.send.click()
+        self.wait_for(self.view.browser_panel.allow.isVisible)
+        self.close_window()
+        self.assertTrue(gate.cancelled)
 
     def test_history_and_context(self):
         self.send("Первый вопрос")

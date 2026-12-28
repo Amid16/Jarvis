@@ -7,10 +7,12 @@ from PyQt6.QtCore import QObject, QThread, QUrl, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QDesktopServices, QFont
 from PyQt6.QtWidgets import QApplication, QMainWindow
 
+from ai.ollama import OllamaProvider
 from config import USER_NAME, WORKSPACE_DIR
 from core.events import bus
 from core.jarvis import Jarvis
 from memory.chat_history import ChatHistory
+from tools.browser import BrowserGate, BrowserSession, BrowserUnavailable
 from UI.ui import ChatView
 
 
@@ -34,10 +36,14 @@ class JarvisWorker(QObject):
     dictated = pyqtSignal(str)
     failed = pyqtSignal(str)
     stopped = pyqtSignal()
+    browser_event = pyqtSignal(str, str, int)
+    browser_ready = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
         self.jarvis = None
+        self.gate = BrowserGate(self.browser_event.emit)
+        self.browser = BrowserSession(self.gate)
 
     @pyqtSlot()
     def start(self):
@@ -45,7 +51,8 @@ class JarvisWorker(QObject):
         bus.console_enabled = False
         self.unsubscribe = bus.subscribe(self.event_received.emit)
         try:
-            self.jarvis = Jarvis(background_memory=True, history=ChatHistory("window"))
+            self.jarvis = Jarvis(provider=OllamaProvider(browser=self.browser),
+                                 background_memory=True, history=ChatHistory("window"))
         except Exception as error:
             self.failed.emit(f"Не удалось запустить JARVIS. {error}")
             return
@@ -68,8 +75,22 @@ class JarvisWorker(QObject):
 
     @pyqtSlot(str)
     def send(self, text):
-        reply = self.jarvis.handle_message(text)
+        try:
+            reply = self.jarvis.handle_message(text)
+        finally:
+            self.browser.finish_turn()
         self.reply_ready.emit(self.jarvis.chat_id, reply)
+
+    @pyqtSlot()
+    def open_browser(self):
+        try:
+            self.browser.open_manual()
+        except BrowserUnavailable as error:
+            self.browser_ready.emit(str(error))
+        except Exception:
+            self.browser_ready.emit("Не удалось показать окно браузера. Откройте его заново.")
+        else:
+            self.browser_ready.emit("")
 
     @pyqtSlot()
     def list_memories(self):
@@ -97,6 +118,7 @@ class JarvisWorker(QObject):
     @pyqtSlot()
     def stop(self):
         try:
+            self.browser.close()
             if self.jarvis is not None:
                 self.jarvis.shutdown()
         finally:
@@ -111,6 +133,7 @@ class MainWindow(QMainWindow):
     search_requested = pyqtSignal(str)
     memories_requested = pyqtSignal()
     dictate_requested = pyqtSignal(bool)
+    browser_requested = pyqtSignal()
     stop_requested = pyqtSignal()
 
     def __init__(self):
@@ -139,6 +162,9 @@ class MainWindow(QMainWindow):
         self.search_requested.connect(self.worker.list_chats)
         self.memories_requested.connect(self.worker.list_memories)
         self.dictate_requested.connect(self.worker.dictate)
+        self.browser_requested.connect(self.worker.open_browser)
+        self.worker.browser_ready.connect(self.on_browser_ready)
+        self.worker.browser_event.connect(self.on_browser_event)
         self.stop_requested.connect(self.worker.stop)
         self.worker.chat_loaded.connect(self.on_chat_loaded)
         self.worker.history_ready.connect(self.on_history)
@@ -161,6 +187,10 @@ class MainWindow(QMainWindow):
         self.view.files.clicked.connect(self.open_folder)
         self.view.attach.clicked.connect(self.select_image)
         self.view.mic.clicked.connect(self.dictate)
+        self.view.browser.clicked.connect(self.open_browser)
+        # При ожидании человека цикл событий рабочего потока занят.
+        # Ответ пробуждает Condition напрямую, не обращаясь к Playwright из GUI.
+        self.view.browser_panel.response.connect(self.worker.gate.respond)
         self.thread.start()
 
     def on_ready(self):
@@ -184,6 +214,7 @@ class MainWindow(QMainWindow):
         self.current = key
         self.view.line.setPlainText(self.drafts.pop(key, ""))
         self.view.show_chat(messages)
+        self.view.browser_panel.reset()
         self.on_ready()
         self.refresh_history()
 
@@ -209,6 +240,8 @@ class MainWindow(QMainWindow):
         if not text or not self.view.send.isEnabled():
             return
         self.view.line.clear()
+        self.worker.gate.reset()
+        self.view.browser_panel.reset()
         self.view.set_busy(True)
         self.view.set_status("Думаю…")
         self.view.append_message("user", text)
@@ -216,10 +249,35 @@ class MainWindow(QMainWindow):
 
     def on_reply(self, key, reply):
         self.current = key
+        if self.view.browser_panel.running:
+            self.view.browser_panel.update_step("idle", "Управляете вы. JARVIS больше не читает страницу.")
         if reply.kind != "empty":
             self.view.append_message("assistant" if reply.kind == "chat" else reply.kind, reply.text)
         self.on_ready()
         self.refresh_history()
+
+    def open_browser(self):
+        self.view.set_busy(True)
+        self.view.set_status("Открываю браузер…")
+        self.browser_requested.emit()
+
+    def on_browser_ready(self, error):
+        if not self.closing:
+            self.on_ready()
+            self.view.browser_panel.update_step("idle", error or
+                "Управляете вы. Войдите в сервис в отдельном окне, затем напишите в чате, "
+                "что сделать на открытой странице. Пароли и коды вводите только на сайте.")
+
+    def on_browser_event(self, kind, text, ticket):
+        if self.closing or self.worker.gate.cancelled:
+            return
+        self.view.browser_panel.update_step(kind, text, ticket)
+        self.view.set_status({"confirm": "Жду подтверждения", "manual": "Управляете вы",
+                              "thinking": "Думаю…"}.get(kind, "Работаю в браузере…"))
+        if kind in ("manual", "confirm"):
+            QApplication.alert(self)
+            self.raise_()
+            self.activateWindow()
 
     def on_event(self, event):
         if self.closing:
@@ -293,6 +351,7 @@ class MainWindow(QMainWindow):
         event.ignore()
         if not self.closing:
             self.closing = True
+            self.worker.gate.respond("stop")
             self.view.setEnabled(False)
             self.view.set_status("Завершаю работу…")
             self.stop_requested.emit()
