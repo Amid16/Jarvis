@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QDialog, QPushButton, QTextBrowser
 
@@ -68,6 +68,21 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(self.view.findChild(Message, "assistant").toPlainText(), "Ответ")
         self.view.transcript.findChild(QPushButton).click()
         self.assertEqual(self.app.clipboard().text(), "**Ответ**")
+
+    @patch("UI.ui.QDesktopServices.openUrl")
+    def test_source_links_require_a_click_and_a_web_url(self, open_url):
+        link = "https://docs.python.org/3/"
+        self.chat.return_value = f"[Документация]({link})"
+        self.send("Найди документацию Python")
+        message = self.view.findChild(Message, "assistant")
+        open_url.assert_not_called()
+        for target in ["file:///tmp/example", "javascript:void(0)", "/go/test", "https://user@host/"]:
+            message.anchorClicked.emit(QUrl(target))
+        open_url.assert_not_called()
+        rect = message.cursorRect(message.document().find("Доку"))
+        self.assertEqual(message.anchorAt(rect.center()), link)
+        QTest.mouseClick(message.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+        open_url.assert_called_once_with(QUrl(link))
 
     def test_history_and_context(self):
         self.send("Первый вопрос")

@@ -114,7 +114,7 @@ class Jarvis:
 
     @property
     def status(self) -> str:
-        """idle, thinking, agent, memory, recall, listening, transcribing, speaking"""
+        """idle, thinking, agent, memory, recall, web_search, listening, transcribing, speaking"""
         return bus.status
 
     def _begin_work(self):

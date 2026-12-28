@@ -1,4 +1,4 @@
-"""Частота анализа и запросы чат-модели к памяти. Без сети и личной базы."""
+"""Анализ диалога и поисковые инструменты чата. Без сети и личной базы."""
 
 from copy import deepcopy
 from pathlib import Path
@@ -174,3 +174,71 @@ class MemoryFlowTest(unittest.TestCase):
         self.assertEqual(self.core.handle_message("Что помнишь про кота?").kind, "chat")
         self.assertEqual(self.memory.search.call_count, 2)
         self.assertIn("недоступен", self.requests[-1][1][-1]["content"])
+
+    @patch("tools.web_search.DDGS")
+    def test_direct_web_search_returns_sources_to_chat_only(self, ddgs):
+        ddgs.return_value.text.return_value = [
+            {"title": "Python", "body": "Список выпусков", "href": "https://www.python.org/downloads/"},
+            {"title": "Python", "body": "Первая версия", "href": "/go/test"},
+            {"title": "Обзор", "body": "История выпусков", "href": "file:///tmp/example"},
+        ]
+        self.responses.extend([tool("web_search", query="  Python   releases "), answer("Нашёл.")])
+        reply = self.core.handle_message("Найди в интернете последнюю версию Python")
+        self.assertEqual(reply.text, "Нашёл.")
+        ddgs.return_value.text.assert_called_once_with("Python releases", max_results=5)
+        self.assertEqual([r[0] for r in self.requests], [OLLAMA_CHAT_MODEL, OLLAMA_CHAT_MODEL])
+        self.assertIn("web_search", self.requests[0][2])
+        result = self.requests[1][1][-1]
+        self.assertEqual(result["role"], "tool")
+        self.assertEqual(result["tool_name"], "web_search")
+        self.assertIn("Список выпусков", result["content"])
+        self.assertIn("https://www.python.org/downloads/", result["content"])
+        self.assertIn("Первая версия", result["content"])
+        self.assertNotIn("/go/test", result["content"])
+        self.assertNotIn("file://", result["content"])
+        self.assertIn("web_search", self.statuses)
+        self.assertNotIn("agent", self.statuses)
+        self.memory.search.assert_not_called()
+        self.exchange("Спасибо")
+        self.assertNotIn("Список выпусков", str(self.requests[-1]))
+        self.assertNotIn("Список выпусков", str(self.core.actions.entries))
+        self.assertEqual(ddgs.return_value.text.call_count, 1)
+
+    @patch("ai.ollama.web_search", return_value="Результат из интернета")
+    def test_web_and_memory_search_have_separate_caches(self, search):
+        self.responses.extend([tool("search_memory", query="Python"),
+                               tool("web_search", query="Python"),
+                               tool("web_search", query=" python "), answer("Готово")])
+        self.assertEqual(self.core.handle_message("Что я знаю о Python и что нового в сети?").text, "Готово")
+        self.memory.search.assert_called_once_with("Python", limit=10)
+        search.assert_called_once_with("Python")
+        self.assertIn('"facts": []', self.requests[1][1][-1]["content"])
+        for request in self.requests[2:]:
+            self.assertEqual(request[1][-1]["content"], "Результат из интернета")
+        self.assertEqual(self.statuses.count("web_search"), 1)
+
+    @patch("tools.web_search.DDGS")
+    def test_web_search_failure_does_not_call_agent(self, ddgs):
+        ddgs.return_value.text.side_effect = TimeoutError("timeout")
+        self.responses.extend([tool("web_search", query=" "), tool("web_search", query="Python"),
+                               answer("Не удалось проверить.")])
+        reply = self.core.handle_message("Проверь в интернете версии Python")
+        self.assertEqual(reply.text, "Не удалось проверить.")
+        ddgs.return_value.text.assert_called_once_with("Python", max_results=5)
+        self.assertIn("непустую", self.requests[1][1][-1]["content"])
+        self.assertIn("Не удалось выполнить поиск", self.requests[2][1][-1]["content"])
+        self.assertNotIn("agent", self.statuses)
+        self.assertEqual(self.statuses[self.statuses.index("web_search") + 1], "thinking")
+
+    @patch("ai.ollama.web_search", return_value="Список выпусков")
+    def test_chat_can_delegate_a_file_after_web_search(self, search):
+        self.responses.extend([tool("web_search", query="Python"),
+                               tool("run_agent", task="Создай документ про Python"),
+                               answer("Документ подготовлен"), answer("Готово")])
+        self.assertEqual(self.core.handle_message("Найди версии Python и создай документ").text, "Готово")
+        search.assert_called_once_with("Python")
+        self.assertEqual([r[0] for r in self.requests],
+                         [OLLAMA_CHAT_MODEL, OLLAMA_CHAT_MODEL, OLLAMA_AGENT_MODEL, OLLAMA_CHAT_MODEL])
+        self.assertIn("web_search", self.requests[2][2])
+        self.assertNotIn("search_memory", self.requests[2][2])
+        self.assertLess(self.statuses.index("web_search"), self.statuses.index("agent"))

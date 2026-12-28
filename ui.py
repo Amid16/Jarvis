@@ -17,7 +17,7 @@ from UI.ui import ChatView
 STATUS_TEXT = {
     "idle": "Готов", "thinking": "Думаю…", "agent": "Агент работает…",
     "memory": "Анализирую диалог…", "recall": "Ищу в памяти…",
-    "listening": "Слушаю…",
+    "web_search": "Ищу в интернете…", "listening": "Слушаю…",
     "transcribing": "Распознаю…", "speaking": "Говорю…",
 }
 

@@ -28,30 +28,29 @@ from tools.pptx_images import add_image_to_pptx
 from tools.docx_images import add_image_to_docx
 
 
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "web_search",
-            "description": (
-                "Ищет актуальную информацию в интернете. Используй, "
-                "когда для ответа нужны свежие или неизвестные тебе "
-                "данные: новости, текущие события, курсы, факты про "
-                "конкретные продукты, версии, даты и так далее. Не "
-                "используй для того, что ты и так знаешь."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Поисковый запрос"
-                    }
-                },
-                "required": ["query"]
-            }
-        }
+WEB_SEARCH_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "web_search",
+        "description": (
+            "Ищет в интернете и возвращает фрагменты со ссылками на источники. "
+            "Используй для явной просьбы найти или проверить информацию в сети, "
+            "новостей, текущих цен, версий и других актуальных или неизвестных фактов. "
+            "Для обычных вопросов, на которые уже знаешь ответ, поиск не нужен."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Краткий поисковый запрос"}
+            },
+            "required": ["query"],
+        },
     },
+}
+
+
+TOOLS = [
+    WEB_SEARCH_TOOL,
     {
         "type": "function",
         "function": {
@@ -584,12 +583,12 @@ RUN_AGENT_TOOL = {
         "name": "run_agent",
         "description": (
             "Передаёт задачу агенту — исполнителю с инструментами. "
-            "Агент умеет: искать информацию в интернете; создавать "
-            "файлы Word, Excel, PowerPoint и Python-файлы в папке "
-            "workspace; вставлять картинки из workspace в презентации "
-            "и документы; смотреть список файлов и переименовывать "
-            "файлы в workspace. Поиск личных воспоминаний выполняй "
-            "самостоятельно через search_memory.\n\n"
+            "Агент умеет создавать файлы Word, Excel, PowerPoint и Python "
+            "в папке workspace, вставлять картинки из workspace в презентации "
+            "и документы, смотреть список файлов и переименовывать "
+            "файлы. Для поиска в интернете вызови web_search "
+            "напрямую, для личных воспоминаний — search_memory. Не передавай "
+            "агенту задачу, если нужен только поиск.\n\n"
             "Вызывай ТОЛЬКО когда для ответа действительно нужно одно "
             "из этих действий. НЕ вызывай для: обычного разговора, "
             "объяснений, советов, мнений, шуток, вопросов, на которые "
@@ -640,14 +639,14 @@ class OllamaProvider(AIProvider):
         self, messages: list[dict], *, actions: ActionContext | None = None,
         search_memory: Callable[[str], list[str]] | None = None,
     ) -> str:
-        """Чат-модель сама решает, нужны ли личная память и помощь агента."""
+        """Чат может искать в сети и памяти напрямую, а работу с файлами поручать агенту."""
         actions = actions or ActionContext()
         working_messages = list(messages)
-        tools = [RUN_AGENT_TOOL]
+        tools = [WEB_SEARCH_TOOL, RUN_AGENT_TOOL]
         if search_memory is not None:
             tools.append(SEARCH_MEMORY_TOOL)
-        # Повторный вызов с тем же запросом не требует нового эмбеддинга.
-        recalled = {}
+        # Кэш живёт один ответ. Личные записи и веб-выдача не смешиваются.
+        searches = {"web_search": {}, "search_memory": {}}
 
         for _ in range(MAX_CHAT_TOOL_ROUNDS):
             result = self._request(
@@ -670,8 +669,8 @@ class OllamaProvider(AIProvider):
                 function = call.get("function", {})
                 name = function.get("name")
                 arguments = function.get("arguments", {})
-                if name == "search_memory" and search_memory is not None:
-                    content = self._recall(arguments, search_memory, recalled)
+                if name == "web_search" or (name == "search_memory" and search_memory is not None):
+                    content = self._chat_search(name, arguments, searches[name], search_memory)
                 elif name == "run_agent":
                     content = self._delegate(call, actions)
                 else:
@@ -692,28 +691,32 @@ class OllamaProvider(AIProvider):
         )
         return result["message"]["content"]
 
-    def _recall(self, arguments, search_memory, recalled):
+    def _chat_search(self, name, arguments, cache, search_memory):
         query = arguments.get("query") if isinstance(arguments, dict) else None
         if not isinstance(query, str) or not query.strip():
             return "Укажи непустую тему поиска в query."
         query = " ".join(query.split())
         key = query.casefold()
-        if key in recalled:
-            return recalled[key]
-        if len(recalled) >= MAX_CHAT_TOOL_ROUNDS:
+        if key in cache:
+            return cache[key]
+        if len(cache) >= MAX_CHAT_TOOL_ROUNDS:
             return "Лимит поиска исчерпан. Ответь по имеющимся данным."
 
-        emit("tools", "Поиск в долговременной памяти", name="search_memory")
-        emit("status", "recall")
+        online = name == "web_search"
+        title = "Поиск в интернете" if online else "Поиск в долговременной памяти"
+        emit("tools", title, name=name)
+        emit("status", "web_search" if online else "recall")
         try:
-            facts = search_memory(query)
-            result = json.dumps({"facts": facts}, ensure_ascii=False)
+            if online:
+                result = web_search(query)
+            else:
+                result = json.dumps({"facts": search_memory(query)}, ensure_ascii=False)
         except Exception as error:
-            emit("memory", f"Поиск не удался: {error}", level="warning")
-            result = "Поиск в памяти недоступен. Не придумывай личные факты."
+            emit("tools" if online else "memory", f"{title} не удался: {error}", level="warning")
+            result = f"{title} недоступен. Не придумывай результаты."
         finally:
             emit("status", "thinking")
-        recalled[key] = result
+        cache[key] = result
         return result
 
     def _delegate(self, call: dict, actions: ActionContext) -> str:

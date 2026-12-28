@@ -84,7 +84,7 @@
 
 | Канал | Что это |
 |---|---|
-| `status` | Состояние в `text` — `idle`, `thinking`, `agent`, `memory` (анализ диалога), `recall` (поиск по запросу модели), `listening`, `transcribing`, `speaking`. В `data["previous"]` — прежнее |
+| `status` | Состояние в `text` — `idle`, `thinking`, `agent`, `memory` (анализ диалога), `recall` (поиск в памяти), `web_search` (поиск в интернете), `listening`, `transcribing`, `speaking`. В `data["previous"]` — прежнее |
 | `note` | Короткая пометка, например «Новая информация сохранена в память.» |
 | `agent` | Задача для агента (`data["task"]`) и его отчёт (`data["report"]`) |
 | `tools` | Вызов инструмента (`data["name"]`, `data["arguments"]`) |
@@ -112,7 +112,7 @@ from core.jarvis import Jarvis
 STATUS_TEXT = {
     "idle": "Готов", "thinking": "Думаю...", "agent": "Агент работает...",
     "memory": "Анализирую диалог...", "recall": "Ищу в памяти...",
-    "listening": "Слушаю...",
+    "web_search": "Ищу в интернете…", "listening": "Слушаю...",
     "transcribing": "Распознаю...", "speaking": "Говорю...",
 }
 

@@ -1,3 +1,5 @@
+from urllib.parse import urlsplit
+
 from ddgs import DDGS
 from tools import ToolSuccess
 
@@ -24,10 +26,17 @@ def web_search(query: str) -> str:
     for index, item in enumerate(results, start=1):
         title = item.get("title", "")
         body = item.get("body", "")
-        href = item.get("href", "")
+        href = (item.get("href") or "").strip()
 
-        lines.append(
-            f"{index}. {title}\n{body}\nИсточник: {href}"
-        )
+        # Часть поисковиков возвращает внутренние пути без домена.
+        # Сохраняем сам фрагмент, но не предлагаем такие пути как ссылки.
+        excerpt = f"{index}. {title}\n{body}"
+        try:
+            url = urlsplit(href)
+            if url.scheme in ("http", "https") and url.hostname and not url.username:
+                excerpt += f"\nИсточник: {href}"
+        except ValueError:
+            pass
+        lines.append(excerpt)
 
     return ToolSuccess("\n\n".join(lines))

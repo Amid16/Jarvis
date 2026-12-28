@@ -4,7 +4,7 @@ from math import ceil
 
 from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
-    QIcon, QPainter, QPixmap, QShortcut, QTextBlockFormat, QTextCursor, QTextDocument,
+    QDesktopServices, QIcon, QPainter, QPixmap, QShortcut, QTextBlockFormat, QTextCursor, QTextDocument,
     QTextOption,
 )
 from PyQt6.QtSvg import QSvgRenderer
@@ -177,12 +177,18 @@ class Message(QTextBrowser):
         self.document().setDocumentMargin(0)
         self.document().documentLayout().documentSizeChanged.connect(self.fit)
         if role == "assistant":
+            self.anchorClicked.connect(self._open_source)
             features = QTextDocument.MarkdownFeature
             self.document().setMarkdown(text, features.MarkdownDialectGitHub | features.MarkdownNoHTML)
             self._format_blocks()
         else:
             self.setPlainText(text)
         self.moveCursor(QTextCursor.MoveOperation.Start)
+
+    @staticmethod
+    def _open_source(url):
+        if url.isValid() and url.scheme() in ("https", "http") and url.host() and not url.userInfo():
+            QDesktopServices.openUrl(url)
 
     def _format_blocks(self):
         # По умолчанию Qt не переносит строки в блоках кода. Одна длинная

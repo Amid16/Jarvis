@@ -20,7 +20,7 @@ def show_event(event):
     elif (
         event.channel == "status"
         and event.text == "thinking"
-        and event.data.get("previous") not in ("thinking", "agent", "recall")
+        and event.data.get("previous") not in ("thinking", "agent", "recall", "web_search")
     ):
         print("\nJARVIS думает...\n")
 
