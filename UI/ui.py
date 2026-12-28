@@ -72,7 +72,7 @@ QWidget { color: #ececec; font-size: 14px; background: transparent; border: 0; }
 QWidget#chat, QDialog { background: #212121; }
 QFrame#sidebar { background: #171717; }
 QLabel#brand { font-weight: 600; font-size: 19px; }
-QLabel#model, QLabel#status, QLabel#note { color: #aaa; font-size: 13px; }
+QLabel#status, QLabel#note { color: #aaa; font-size: 13px; }
 QLabel#section { color: #a6a6a6; font-size: 13px; font-weight: 600; padding: 18px 12px 6px; }
 QLabel#heading { font-size: 31px; font-weight: 600; color: #fafafa; }
 QLabel#footnote { color: #9b9b9b; font-size: 12px; }
@@ -215,7 +215,7 @@ class Message(QTextBrowser):
 class ChatView(QWidget):
     """Отображение и действия пользователя. Ядро не зависит от Qt."""
 
-    def __init__(self, user_name, model):
+    def __init__(self, user_name):
         super().__init__()
         self.setObjectName("chat")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
@@ -234,7 +234,7 @@ class ChatView(QWidget):
         window.addWidget(self.sidebar)
         main = layout()
         window.addLayout(main, 1)
-        self._build_header(main, model)
+        self._build_header(main)
         self._build_messages(main)
 
         # На старте поле по центру. В диалоге всё свободное место занимает лента.
@@ -319,19 +319,13 @@ class ChatView(QWidget):
         self.show_hints.toggled.connect(self._update_layout)
         self.options.clicked.connect(lambda: self._popup(menu, self.options))
 
-    def _build_header(self, main, model):
+    def _build_header(self, main):
         header = layout(row=True, gap=11, margins=(22, 12, 24, 12))
         self.expand = button("panel", "Показать панель")
         header.addWidget(self.expand)
         brand = label("JARVIS", "brand")
         brand.setFixedHeight(36)
         header.addWidget(brand)
-        name, _, size = model.partition(":")
-        model_label = label(f"{name.capitalize()} {size.upper()}" if name.startswith("qwen") else model,
-                            "model")
-        model_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        model_label.setMinimumWidth(0)
-        header.addWidget(model_label)
         header.addStretch()
         self.dot = QLabel()
         self.dot.setFixedSize(7, 7)

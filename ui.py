@@ -7,7 +7,7 @@ from PyQt6.QtCore import QObject, QThread, QUrl, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QDesktopServices, QFont
 from PyQt6.QtWidgets import QApplication, QMainWindow
 
-from config import OLLAMA_CHAT_MODEL, USER_NAME, WORKSPACE_DIR
+from config import USER_NAME, WORKSPACE_DIR
 from core.events import bus
 from core.jarvis import Jarvis
 from UI.ui import ChatView
@@ -112,7 +112,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(640, 480)
         screen = self.screen().availableGeometry()
         self.resize(min(1200, screen.width() - 40), min(780, screen.height() - 70))
-        self.view = ChatView(USER_NAME, OLLAMA_CHAT_MODEL)
+        self.view = ChatView(USER_NAME)
         self.setCentralWidget(self.view)
         self.setWindowIcon(self.view.windowIcon())
 
