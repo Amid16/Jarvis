@@ -1,0 +1,558 @@
+"""Окно чата. Работа с ядром и потоком находится в корневом ui.py."""
+
+from math import ceil
+
+from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (
+    QIcon, QPainter, QPixmap, QShortcut, QTextBlockFormat, QTextCursor, QTextDocument,
+    QTextOption,
+)
+from PyQt6.QtSvg import QSvgRenderer
+from PyQt6.QtWidgets import (
+    QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
+    QTextBrowser, QTextEdit, QVBoxLayout, QWidget,
+)
+
+
+# Векторные значки не зависят от шрифтов и текущей рабочей папки.
+PATHS = {
+    "panel": "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM9 4v16",
+    "new": "M12 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-6"
+           "M16.5 4.5l3 3M9 12l9-9a2.12 2.12 0 0 1 3 3l-9 9-4 1Z",
+    "search": "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0ZM15 15l6 6",
+    "folder": "M3 8h18v10q0 2-2 2H5q-2 0-2-2V6q0-2 2-2h5l3 4",
+    "memory": "M12 6a3 3 0 1 0-6 0C3 6 2 10 4 12c-2 2-1 6 2 6a3 3 0 1 0 6 0V6"
+              "a3 3 0 1 1 6 0c3 0 4 4 2 6 2 2 1 6-2 6a3 3 0 1 1-6 0M6 6v2"
+              "m12-2v2M4 12h2m14 0h-2M6 18q0-3 2-3m10 3q0-3-2-3",
+    "tune": "M3 7h3m5 0h10M3 17h10m5 0h3M11 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0"
+            "M18 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0",
+    "plus": "M4 12h16M12 4v16",
+    "mic": "M9 6a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0ZM5 11v1a7 7 0 0 0 14 0v-1M12 19v3",
+    "stop": "M6 6h12v12H6Z",
+    "send": "M12 20V4m-7 7 7-7 7 7",
+    "copy": "M8 10q0-2 2-2h9q2 0 2 2v9q0 2-2 2h-9q-2 0-2-2ZM15 5q0-2-2-2H5q-2 0-2 2v8q0 2 2 2",
+    "check": "M4 12l5 5L20 6",
+    "doc": "M5 5q0-2 2-2h7l5 5v11q0 2-2 2H7q-2 0-2-2ZM14 3v6h5M9 13h6m-6 4h4",
+    "globe": "M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 0 1 19 0ZM2.5 12h19"
+             "M12 2.5a15 15 0 0 1 0 19 15 15 0 0 1 0-19Z",
+    "code": "M7 7l-5 5 5 5m10-10 5 5-5 5M14 4l-4 16",
+    "idea": "M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9ZM10 21h4",
+    "chat": "M21 11.5a9 9 0 0 1-13 8L3 21l1.5-5A9 9 0 1 1 21 11.5Z",
+    "more": "M5 12h.2M12 12h.2M19 12h.2",
+    "logo": "M12 2 21 7v10l-9 5-9-5V7ZM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5v5l-4.5 2.5-4.5-2.5V9.5l9-5",
+}
+
+
+def icon(name, color="#eeeeee"):
+    stroke = {"more": 3, "send": 2.2, "logo": 1.5}.get(name, 1.8)
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+           f'<path d="{PATHS[name]}" stroke="{color}" stroke-width="{stroke}" '
+           'stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>')
+    pixmap = QPixmap(72, 72)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    QSvgRenderer(svg.encode()).render(painter)
+    painter.end()
+    result = QIcon(pixmap)
+    if name == "send":
+        result.addPixmap(pixmap, QIcon.Mode.Disabled)
+    return result
+
+
+SUGGESTIONS = (
+    ("doc", "#e7a65a", "Создать документ", "Создай документ Word на тему "),
+    ("globe", "#71b5fa", "Поиск в сети", "Найди в интернете "),
+    ("code", "#a68cff", "Написать код", "Напиши код на Python, который "),
+    ("idea", "#71cba0", "Придумать идеи", "Предложи идеи для "),
+)
+
+STYLE = """
+QWidget { color: #ececec; font-size: 14px; background: transparent; border: 0; }
+QWidget#chat, QDialog { background: #212121; }
+QFrame#sidebar { background: #171717; }
+QLabel#brand { font-weight: 600; font-size: 19px; }
+QLabel#model, QLabel#status, QLabel#note { color: #aaa; font-size: 13px; }
+QLabel#section { color: #a6a6a6; font-size: 13px; font-weight: 600; padding: 18px 12px 6px; }
+QLabel#heading { font-size: 31px; font-weight: 600; color: #fafafa; }
+QLabel#footnote { color: #9b9b9b; font-size: 12px; }
+QLabel#avatar { background: #256c5d; border-radius: 17px; color: white; font-weight: 600; }
+QLabel#name { font-weight: 600; }
+QFrame#profile { border-top: 1px solid #303030; }
+QPushButton, QLineEdit { padding: 0; border-radius: 9px; }
+QPushButton:hover, QLineEdit:hover, QLineEdit:focus { background: #323232; }
+QPushButton:pressed { background: #3c3c3c; }
+QPushButton:disabled { color: #888; }
+QPushButton#nav { text-align: left; padding-left: 11px; font-size: 15px; }
+QLineEdit { padding: 0 10px 0 38px; font-size: 15px; placeholder-text-color: #ececec; }
+QListWidget { outline: none; }
+QListWidget::item { height: 38px; padding: 0 12px; border-radius: 9px; }
+QListWidget::item:hover { background: #262626; }
+QListWidget::item:selected { background: #303030; color: #fafafa; }
+QFrame#composer { background: #303030; border-radius: 27px; }
+QTextEdit#editor { font-size: 16px; selection-background-color: #37608e; placeholder-text-color: #aaa; }
+QPushButton#round { border-radius: 18px; }
+QPushButton#round:hover, QPushButton#tools:hover { background: #424242; }
+QPushButton#tools { border-radius: 18px; padding: 0 11px; }
+QPushButton#send { background: #fafafa; border-radius: 18px; }
+QPushButton#send:hover { background: #dedede; }
+QPushButton#send:disabled { background: #a3a3a3; }
+QPushButton#suggestion { border: 1px solid #444; border-radius: 19px;
+                        font-size: 14px; color: #c4c4c4; padding: 0 14px; }
+QTextBrowser { font-size: 16px; selection-background-color: #37608e; }
+QTextBrowser#user { background: #303030; border-radius: 20px; padding: 10px 17px; }
+QScrollBar:vertical { width: 7px; background: transparent; }
+QScrollBar::handle:vertical { background: #515151; min-height: 28px; border-radius: 3px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QMenu, QToolTip { background: #2b2b2b; color: #eee; border: 1px solid #424242; padding: 6px; }
+QMenu::item { padding: 7px 22px 7px 28px; border-radius: 6px; }
+QMenu::item:selected { background: #414141; }
+"""
+
+
+def button(name, hint, text="", style="round", size=20, color="#ececec"):
+    widget = QPushButton(icon(name, color), text)
+    widget.setObjectName(style)
+    widget.setIconSize(QSize(size, size))
+    widget.setCursor(Qt.CursorShape.PointingHandCursor)
+    widget.setToolTip(hint)
+    widget.setAccessibleName(hint)
+    if not text:
+        widget.setFixedSize(36, 36)
+    else:
+        widget.setFixedHeight(40 if style == "nav" else 38)
+    return widget
+
+
+def label(text, style):
+    widget = QLabel()
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    widget.setText(text)
+    widget.setObjectName(style)
+    return widget
+
+
+def layout(parent=None, *, row=False, gap=0, margins=(0, 0, 0, 0)):
+    box = (QHBoxLayout if row else QVBoxLayout)(parent)
+    box.setContentsMargins(*margins)
+    box.setSpacing(gap)
+    return box
+
+
+class PromptEdit(QTextEdit):
+    submitted = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("editor")
+        self.setAcceptRichText(False)
+        self.setPlaceholderText("Спросите что-нибудь")
+        self.setTabChangesFocus(True)
+        self.document().setDocumentMargin(0)
+        self.setFixedHeight(29)
+        self.document().documentLayout().documentSizeChanged.connect(
+            lambda size: self.setFixedHeight(min(146, max(29, ceil(size.height()) + 4)))
+        )
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                self.submitted.emit()
+                return
+        super().keyPressEvent(event)
+
+
+class Message(QTextBrowser):
+    """Текст выделяется мышью. Прокрутка общая для всей переписки."""
+
+    def __init__(self, parent, role, text):
+        super().__init__(parent)
+        self.setObjectName(role)
+        self.ensurePolished()
+        self.setOpenLinks(False)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.document().setDocumentMargin(0)
+        self.document().documentLayout().documentSizeChanged.connect(self.fit)
+        if role == "assistant":
+            features = QTextDocument.MarkdownFeature
+            self.document().setMarkdown(text, features.MarkdownDialectGitHub | features.MarkdownNoHTML)
+            self._format_blocks()
+        else:
+            self.setPlainText(text)
+        self.moveCursor(QTextCursor.MoveOperation.Start)
+
+    def _format_blocks(self):
+        # По умолчанию Qt не переносит строки в блоках кода. Одна длинная
+        # строка создавала горизонтальную прокрутку для всего ответа.
+        cursor = QTextCursor(self.document())
+        cursor.beginEditBlock()
+        while True:
+            block = cursor.blockFormat()
+            block.setNonBreakableLines(False)
+            block.setLineHeight(120, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+            if cursor.blockNumber() and not cursor.currentList():
+                block.setTopMargin(8)
+            cursor.setBlockFormat(block)
+            if not cursor.movePosition(QTextCursor.MoveOperation.NextBlock):
+                break
+        cursor.endEditBlock()
+
+    def loadResource(self, kind, url):
+        # Ответ модели не должен подгружать изображения или локальные файлы.
+        return None
+
+    def fit(self, size):
+        padding = 20 if self.objectName() == "user" else 0
+        self.setFixedHeight(ceil(size.height()) + padding + 2)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class ChatView(QWidget):
+    """Отображение и действия пользователя. Ядро не зависит от Qt."""
+
+    def __init__(self, user_name, model):
+        super().__init__()
+        self.setObjectName("chat")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.setStyleSheet(STYLE)
+        self.setWindowIcon(icon("logo"))
+        self._collapsed = None
+        self._empty = True
+        self._busy = True
+        self._recording = False
+
+        window = layout(self, row=True)
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName("sidebar")
+        self.sidebar.setFixedWidth(252)
+        self._build_sidebar(user_name)
+        window.addWidget(self.sidebar)
+        main = layout()
+        window.addLayout(main, 1)
+        self._build_header(main, model)
+        self._build_messages(main)
+
+        # На старте поле по центру. В диалоге всё свободное место занимает лента.
+        self.home_top = QWidget()
+        main.addWidget(self.home_top, 9)
+        self.heading = label("Чем могу помочь?", "heading")
+        self.heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        main.addWidget(self.heading)
+        self.prompt_area = QWidget()
+        self.prompt_area.setMaximumWidth(784)
+        self._build_composer()
+        prompt_row = layout(row=True)
+        prompt_row.addWidget(self.prompt_area)
+        main.addLayout(prompt_row)
+        self.home_bottom = QWidget()
+        main.addWidget(self.home_bottom, 11)
+        footnote = label("JARVIS может ошибаться. Проверяйте важную информацию.", "footnote")
+        footnote.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        footnote.setFixedHeight(39)
+        main.addWidget(footnote)
+
+        self.line.submitted.connect(self.send.click)
+        self.line.textChanged.connect(self._update_controls)
+        self.collapse.clicked.connect(self.toggle_sidebar)
+        self.expand.clicked.connect(self.toggle_sidebar)
+        QShortcut("Ctrl+N", self, activated=self.new_chat.click)
+        QShortcut("Ctrl+K", self, activated=self.focus_search)
+        self.set_empty(True)
+        self._update_controls()
+
+    def _build_sidebar(self, user_name):
+        column = layout(self.sidebar, margins=(10, 10, 10, 0), gap=2)
+        top = layout(row=True, margins=(8, 0, 0, 10))
+        logo = QLabel()
+        logo.setPixmap(icon("logo").pixmap(30, 30))
+        self.collapse = button("panel", "Свернуть панель", color="#b4b4b4")
+        top.addWidget(logo)
+        top.addStretch()
+        top.addWidget(self.collapse)
+        column.addLayout(top)
+        self.new_chat = button("new", "Новый чат (Ctrl+N)", " Новый чат", "nav")
+        column.addWidget(self.new_chat)
+        self.search = QLineEdit()
+        self.search.setFixedHeight(40)
+        self.search.setPlaceholderText("Поиск по чатам")
+        self.search.setToolTip("Поиск по чатам (Ctrl+K)")
+        self.search.setClearButtonEnabled(True)
+        magnifier = QLabel(self.search)
+        magnifier.setPixmap(icon("search").pixmap(20, 20))
+        magnifier.move(11, 10)
+        magnifier.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        column.addWidget(self.search)
+        self.files = button("folder", "Открыть папку workspace", " Рабочая папка", "nav")
+        self.memory = button("memory", "Показать память JARVIS", " Память", "nav")
+        column.addWidget(self.files)
+        column.addWidget(self.memory)
+        self.section = label("Недавние", "section")
+        column.addWidget(self.section)
+        self.history = QListWidget()
+        self.history.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.history.setTextElideMode(Qt.TextElideMode.ElideRight)
+        column.addWidget(self.history, 1)
+
+        profile = QFrame()
+        profile.setObjectName("profile")
+        bottom = layout(profile, row=True, gap=10, margins=(9, 14, 0, 14))
+        avatar = label(user_name[:1].upper(), "avatar")
+        avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        avatar.setFixedSize(34, 34)
+        bottom.addWidget(avatar)
+        name = label(user_name, "name")
+        name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        name.setToolTip(user_name)
+        bottom.addWidget(name, 1)
+        self.options = button("more", "Настройки чата")
+        bottom.addWidget(self.options)
+        column.addWidget(profile)
+        menu = QMenu(self)
+        self.show_hints = menu.addAction("Быстрые подсказки")
+        self.show_hints.setCheckable(True)
+        self.show_hints.setChecked(True)
+        self.show_hints.toggled.connect(self._update_layout)
+        self.options.clicked.connect(lambda: self._popup(menu, self.options))
+
+    def _build_header(self, main, model):
+        header = layout(row=True, gap=11, margins=(22, 12, 24, 12))
+        self.expand = button("panel", "Показать панель")
+        header.addWidget(self.expand)
+        brand = label("JARVIS", "brand")
+        brand.setFixedHeight(36)
+        header.addWidget(brand)
+        name, _, size = model.partition(":")
+        model_label = label(f"{name.capitalize()} {size.upper()}" if name.startswith("qwen") else model,
+                            "model")
+        model_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        model_label.setMinimumWidth(0)
+        header.addWidget(model_label)
+        header.addStretch()
+        self.dot = QLabel()
+        self.dot.setFixedSize(7, 7)
+        header.addWidget(self.dot)
+        self.status = label("", "status")
+        header.addWidget(self.status)
+        main.addLayout(header)
+        self.set_status("Загрузка…")
+
+    def _build_messages(self, main):
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        page = QWidget()
+        center = layout(page, row=True, margins=(24, 0, 24, 0))
+        self.transcript = QWidget()
+        self.transcript.setMaximumWidth(736)
+        center.addWidget(self.transcript)
+        self.messages = layout(self.transcript, gap=19, margins=(0, 26, 0, 12))
+        self.messages.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.scroll.setWidget(page)
+        bar = self.scroll.verticalScrollBar()
+        self._follow = True
+        bar.rangeChanged.connect(self._scroll_if_following)
+        bar.valueChanged.connect(self._track_scroll)
+        main.addWidget(self.scroll, 20)
+
+    def _build_composer(self):
+        outer = layout(self.prompt_area, gap=19, margins=(24, 27, 24, 0))
+        self.composer = QFrame()
+        self.composer.setObjectName("composer")
+        field = layout(self.composer, gap=11, margins=(11, 16, 11, 10))
+        editor = layout(row=True, margins=(10, 0, 6, 0))
+        self.line = PromptEdit()
+        editor.addWidget(self.line)
+        field.addLayout(editor)
+        actions = layout(row=True, gap=3)
+        self.attach = button("plus", "Выбрать изображение из рабочей папки", size=22)
+        self.tools = button("tune", "Инструменты JARVIS", " Инструменты", "tools", 18)
+        self.mic = button("mic", "Диктовать")
+        self.send = button("send", "Отправить (Enter)", style="send", size=21, color="#141414")
+        actions.addWidget(self.attach)
+        actions.addWidget(self.tools)
+        actions.addStretch()
+        actions.addWidget(self.mic)
+        actions.addSpacing(2)
+        actions.addWidget(self.send)
+        field.addLayout(actions)
+        outer.addWidget(self.composer)
+        self.hints = QWidget()
+        self.hints.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        choices = layout(self.hints, row=True, gap=9)
+        choices.addStretch()
+        self.tool_menu = QMenu(self)
+        self.tools.clicked.connect(lambda: self._popup(self.tool_menu, self.tools))
+        for name, color, title, prompt in SUGGESTIONS:
+            choice = button(name, prompt.strip(), " " + title, "suggestion", 17, color)
+            choice.clicked.connect(lambda _, p=prompt: self.insert_prompt(p))
+            choices.addWidget(choice)
+            self.tool_menu.addAction(icon(name, color), title).triggered.connect(
+                lambda _, p=prompt: self.insert_prompt(p)
+            )
+        choices.addStretch()
+        for title, prompt in (("Создать презентацию", "Создай презентацию на тему "),
+                              ("Создать таблицу", "Создай таблицу Excel с ")):
+            self.tool_menu.addAction(title).triggered.connect(lambda _, p=prompt: self.insert_prompt(p))
+        outer.addWidget(self.hints)
+
+    def _popup(self, menu, anchor):
+        point = anchor.rect().bottomLeft()
+        if anchor.mapTo(self, point).y() > self.height() / 2:
+            point.setY(-menu.sizeHint().height() - 6)
+        menu.popup(anchor.mapToGlobal(point))
+
+    def insert_prompt(self, text):
+        self.line.moveCursor(QTextCursor.MoveOperation.End)
+        if self.line.toPlainText().strip():
+            self.line.insertPlainText(" ")
+        self.line.insertPlainText(text)
+        self.line.setFocus()
+
+    def toggle_sidebar(self):
+        self._collapsed = not self.sidebar.isHidden()
+        self._update_layout()
+
+    def focus_search(self):
+        self._collapsed = False
+        self._update_layout()
+        self.search.setFocus()
+        self.search.selectAll()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_layout()
+
+    def _update_layout(self):
+        collapsed = self.width() < 900 if self._collapsed is None else self._collapsed
+        self.sidebar.setVisible(not collapsed)
+        self.expand.setVisible(collapsed)
+        width = self.width() - (0 if collapsed else self.sidebar.width())
+        self.hints.setVisible(self._empty and self.show_hints.isChecked()
+                              and width >= self.hints.sizeHint().width() + 48)
+
+    def set_empty(self, empty):
+        self._empty = empty
+        for widget in (self.heading, self.home_top, self.home_bottom):
+            widget.setVisible(empty)
+        self.scroll.setVisible(not empty)
+        self._update_layout()
+
+    def set_status(self, text, ready=False):
+        self.status.setText(text)
+        color = "#62c89d" if ready else "#e2ad62"
+        self.dot.setStyleSheet(f"background: {color}; border-radius: 3px;")
+
+    def set_busy(self, busy, recording=False):
+        self._busy, self._recording = busy, recording
+        self.mic.setIcon(icon("stop", "#ff8787") if recording else icon("mic"))
+        self.mic.setToolTip("Завершить запись" if recording else "Диктовать")
+        self._update_controls()
+        if not busy and not recording:
+            self.line.setFocus()
+
+    def _update_controls(self):
+        available = not self._busy and not self._recording
+        for widget in (self.new_chat, self.history, self.memory, self.line,
+                       self.tools, self.hints, self.attach):
+            widget.setEnabled(available)
+        self.mic.setEnabled(not self._busy)
+        self.send.setEnabled(available and bool(self.line.toPlainText().strip()))
+
+    def show_history(self, chats, current):
+        self.history.clear()
+        query = self.search.text().casefold().strip()
+        for key in reversed(chats):
+            messages = chats[key]
+            if not messages or not any(query in text.casefold() for _, text in messages):
+                continue
+            title = " ".join(messages[0][1].split())[:100]
+            item = QListWidgetItem(title, self.history)
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            item.setToolTip(title)
+            if key == current:
+                self.history.setCurrentItem(item)
+        self.section.setVisible(bool(self.history.count() or query))
+        self.section.setText("Ничего не найдено" if not self.history.count() else "Недавние")
+
+    def show_chat(self, messages):
+        while self.messages.count():
+            self.messages.takeAt(0).widget().deleteLater()
+        self.set_empty(not messages)
+        for role, text in messages:
+            self.append_message(role, text)
+
+    def append_message(self, role, text):
+        self.set_empty(False)
+        if role == "note":
+            note = label(text, "note")
+            note.setWordWrap(True)
+            self.messages.addWidget(note)
+        elif role == "user":
+            line = QWidget(self.transcript)
+            line.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            row = layout(line, row=True)
+            row.addStretch(1)
+            message = Message(line, role, text)
+            width = max(message.fontMetrics().horizontalAdvance(s) for s in text.split("\n"))
+            message.setMaximumWidth(width + 39)
+            row.addWidget(message, 4)
+            self.messages.addWidget(line)
+        else:
+            answer = QWidget(self.transcript)
+            answer.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            column = layout(answer, gap=4)
+            column.addWidget(Message(answer, role, text))
+            copy = button("copy", "Скопировать ответ", size=16, color="#aaa")
+            copy.clicked.connect(lambda: self._copy(copy, text))
+            column.addWidget(copy)
+            self.messages.addWidget(answer)
+        self._follow = True
+        self._scroll_if_following()
+
+    def _track_scroll(self, value):
+        self._follow = value >= self.scroll.verticalScrollBar().maximum() - 2
+
+    def _scroll_if_following(self):
+        bar = self.scroll.verticalScrollBar()
+        if self._follow:
+            bar.setValue(bar.maximum())
+
+    def _copy(self, copy, text):
+        QApplication.clipboard().setText(text)
+        copy.setIcon(icon("check", "#70dcb0"))
+        timer = QTimer(copy)
+        timer.setSingleShot(True)
+        timer.timeout.connect(lambda: copy.setIcon(icon("copy", "#aaa")))
+        timer.timeout.connect(timer.deleteLater)
+        timer.start(1300)
+
+    def show_memories(self, memories):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Память JARVIS")
+        dialog.resize(510, 420)
+        column = layout(dialog, gap=16, margins=(22, 22, 22, 22))
+        column.addWidget(label("Память", "brand"))
+        facts = QTextBrowser()
+        facts.setPlainText("\n\n".join(f"[{m.id}]  {m.content}" for m in memories)
+                           or "Память пока пуста.")
+        column.addWidget(facts)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.open()
+
+    def choose_image(self, root):
+        return QFileDialog.getOpenFileName(
+            self, "Выберите изображение в рабочей папке", root,
+            "Изображения (*.jpg *.jpeg *.png *.bmp *.gif *.tif *.tiff *.webp)",
+        )[0]
+
+    def warn(self, text):
+        popup = QMessageBox(QMessageBox.Icon.Warning, "JARVIS", "", parent=self)
+        popup.setTextFormat(Qt.TextFormat.PlainText)
+        popup.setText(text)
+        popup.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        popup.open()
