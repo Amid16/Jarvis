@@ -252,9 +252,9 @@ class Answer(QWidget):
         if kind == "thinking":
             if self.thoughts is None:
                 self.thoughts = Message(self, "thinking", "")
-                self.thoughts.hide()
-                toggle = button("right", "Показать или скрыть рассуждения", "Рассуждения", "thoughts", 14, "#aaa")
+                toggle = button("down", "Показать или скрыть рассуждения", "Рассуждения", "thoughts", 14, "#aaa")
                 toggle.setCheckable(True)
+                toggle.setChecked(True)
                 toggle.setFixedHeight(29)
                 toggle.toggled.connect(self.thoughts.setVisible)
                 toggle.toggled.connect(lambda opened: toggle.setIcon(icon("down" if opened else "right", "#aaa")))

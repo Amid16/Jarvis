@@ -38,6 +38,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             for item in self.server.parts:
+                if isinstance(item, threading.Event):
+                    item.wait(8)
+                    continue
                 if item is None:
                     self.server.resume.wait(8)
                     continue
@@ -129,12 +132,54 @@ class StreamWindowTest(unittest.TestCase):
         self.assertTrue(self.view.stop_response.isVisible())
         self.assertEqual(self.view.streaming.body.toPlainText(), "При")
 
+    def test_thinking_is_visible_and_grows_before_the_first_answer_token(self):
+        next_chunk = threading.Event()
+        self.addCleanup(next_chunk.set)
+        self.server.parts = [
+            {"message": {"thinking": "Первый"}},
+            next_chunk,
+            {"message": {"thinking": " фрагмент"}},
+            None,
+            {"message": {"content": "Готово"}, "done": True},
+        ]
+        self.send()
+        self.wait(lambda: self.view.streaming and self.view.streaming.thoughts
+                  and self.view.streaming.thoughts.isVisible())
+        answer = self.view.streaming
+        self.assertEqual(answer.thoughts.toPlainText(), "Первый")
+        self.assertIsNone(answer.body)
+        next_chunk.set()
+        self.wait(lambda: answer.thoughts.toPlainText() == "Первый фрагмент")
+        self.assertTrue(answer.thoughts.isVisible())
+        self.assertIsNone(answer.body)
+        self.server.resume.set()
+        self.wait(self.view.line.isEnabled)
+        self.assertEqual(answer.body.toPlainText(), "Готово")
+
+    def test_collapse_is_respected_while_thinking_continues(self):
+        self.server.parts = [
+            {"message": {"thinking": "Часть 1"}},
+            None,
+            {"message": {"thinking": " и часть 2"}},
+            {"message": {"content": "Готово"}, "done": True},
+        ]
+        self.send()
+        self.wait(lambda: self.view.streaming and self.view.streaming.thoughts
+                  and self.view.streaming.thoughts.isVisible())
+        answer = self.view.streaming
+        toggle = answer.findChild(QPushButton, "thoughts")
+        toggle.click()
+        self.server.resume.set()
+        self.wait(self.view.line.isEnabled)
+        self.assertFalse(answer.thoughts.isVisible())
+        toggle.click()
+        self.wait(answer.thoughts.isVisible)
+        self.assertEqual(answer.thoughts.toPlainText(), "Часть 1 и часть 2")
+
     def test_live_text_thinking_copy_and_playback(self):
         self.first_chunk()
         self.assertTrue(self.server.requests[0]["stream"])
         answer = self.view.streaming
-        self.assertFalse(answer.thoughts.isVisible())
-        answer.findChild(QPushButton, "thoughts").click()
         self.wait(answer.thoughts.isVisible)
         self.assertEqual(answer.thoughts.toPlainText(), "Тестовое поле")
         self.server.resume.set()
