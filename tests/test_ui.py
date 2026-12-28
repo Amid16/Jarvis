@@ -1,6 +1,8 @@
 """Проверки окна без реальных запросов к Ollama, микрофона и базы пользователя."""
 
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -20,12 +22,17 @@ class ChatTest(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch("memory.chat_history.HISTORY_PATH", folder / "chats.db"))
         self.enterContext(patch("memory.database.DATABASE_PATH", ":memory:"))
         self.enterContext(patch("memory.embeddings.EmbeddingProvider.embed", return_value=[1.0]))
         self.enterContext(patch("memory.decision.MemoryDecision.extract_facts", return_value=[]))
         self.chat = self.enterContext(patch("ai.ollama.OllamaProvider.chat", return_value="**Ответ**"))
-        self.window = MainWindow()
         self.addCleanup(self.close_window)
+        self.start_window()
+
+    def start_window(self):
+        self.window = MainWindow()
         self.view = self.window.view
         self.window.show()
         self.wait_for(lambda: self.window.initialized)
@@ -71,11 +78,36 @@ class ChatTest(unittest.TestCase):
         self.send("Второй вопрос")
         self.assertNotIn("Первый вопрос", str(self.chat.call_args))
         self.view.search.setText("первый")
-        self.assertEqual(self.view.history.count(), 1)
+        self.wait_for(lambda: self.view.history.count() == 1)
         rect = self.view.history.visualItemRect(self.view.history.item(0))
         QTest.mouseClick(self.view.history.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
         self.wait_for(self.view.line.isEnabled)
         self.assertEqual(self.view.line.toPlainText(), "черновик")
+        self.send("Продолжи")
+        self.assertIn("Первый вопрос", str(self.chat.call_args))
+        self.assertNotIn("Второй вопрос", str(self.chat.call_args))
+
+    def test_restart_restores_selection_messages_and_search(self):
+        self.send("Первый вопрос")
+        first = self.window.current
+        self.view.new_chat.click()
+        self.wait_for(self.view.line.isEnabled)
+        self.chat.return_value = "Содержимое второго диалога"
+        self.send("Второй вопрос")
+        self.window.switch_chat(first)
+        self.wait_for(self.view.line.isEnabled)
+        self.view.line.setPlainText("неотправленный текст")
+        self.close_window()
+        self.start_window()
+        self.wait_for(lambda: self.view.history.count() == 2)
+        self.assertEqual(self.window.current, first)
+        self.assertEqual(self.view.line.toPlainText(), "")
+        self.assertEqual(self.view.findChild(Message, "user").toPlainText(), "Первый вопрос")
+        self.assertEqual(self.view.findChild(Message, "assistant").toPlainText(), "Ответ")
+        self.assertEqual(self.chat.call_count, 2)
+        self.view.search.setText("СОДЕРЖИМОЕ")
+        self.wait_for(lambda: self.view.history.count() == 1)
+        self.assertEqual(self.view.history.item(0).text(), "Второй вопрос")
         self.send("Продолжи")
         self.assertIn("Первый вопрос", str(self.chat.call_args))
         self.assertNotIn("Второй вопрос", str(self.chat.call_args))

@@ -1,6 +1,7 @@
 import os
 
 from config import WORKSPACE_DIR
+from tools import ToolSuccess
 from tools.workspace import (
     BACKUP_DIR_NAME,
     ensure_workspace,
@@ -73,7 +74,7 @@ def list_workspace_files(
 
         return "В workspace пока нет файлов."
 
-    return "Файлы в workspace:\n" + "\n".join(lines)
+    return ToolSuccess("Файлы в workspace:\n" + "\n".join(lines))
 
 
 def rename_workspace_file(filename: str, new_name: str) -> str:
@@ -114,4 +115,4 @@ def rename_workspace_file(filename: str, new_name: str) -> str:
 
     os.rename(source, target)
 
-    return f"Файл workspace/{old_display} переименован в workspace/{new_display}."
+    return ToolSuccess(f"Файл workspace/{old_display} переименован в workspace/{new_display}.")

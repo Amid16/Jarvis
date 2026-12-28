@@ -4,6 +4,7 @@ from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Cm, Emu, Pt
 
+from tools import ToolSuccess
 from tools.images import prepare_image, check_image_file, find_image
 from tools.workspace import (
     safe_existing_file,
@@ -253,7 +254,7 @@ def add_image_to_docx(
     backup = backup_file(docx_path)
     document.save(docx_path)
 
-    return (
+    return ToolSuccess(
         f"Картинка workspace/{relative_to_workspace(image_path)} "
         f"вставлена {where} документа workspace/{filename}. Прежняя "
         f"версия документа сохранена в workspace/{backup}."

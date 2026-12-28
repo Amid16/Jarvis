@@ -1,0 +1,116 @@
+"""Локальная история диалогов. Хранится отдельно от личных фактов jarvis.db."""
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+
+from config import BASE_DIR
+
+HISTORY_PATH = Path(BASE_DIR) / "data" / "database" / "chats.db"
+
+
+@dataclass
+class Turn:
+    question: str
+    answer: str
+    kind: str
+    notes: list[str]
+    actions: list[str]
+
+    def visible(self):
+        yield "user", self.question
+        for note in self.notes:
+            yield "note", note
+        yield "assistant" if self.kind == "chat" else self.kind, self.answer
+
+
+class ChatHistory:
+    """Общая история. Окно и консоль запоминают свой активный чат."""
+
+    def __init__(self, client="default", path=None):
+        path = HISTORY_PATH if path is None else path
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.client = client
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        # Встроенный SQLite LOWER не учитывает регистр кириллицы.
+        self.db.create_function("fold", 1, str.casefold)
+        self.db.create_function("note_text", 1, lambda raw: "\n".join(json.loads(raw)).casefold())
+        self.db.executescript("""
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS chats (
+                id INTEGER PRIMARY KEY, title TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS turns (
+                id INTEGER PRIMARY KEY,
+                chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                question TEXT NOT NULL, answer TEXT NOT NULL, kind TEXT NOT NULL,
+                notes TEXT NOT NULL, actions TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS by_chat ON turns(chat_id, id);
+            CREATE TABLE IF NOT EXISTS active (
+                client TEXT PRIMARY KEY, chat_id INTEGER REFERENCES chats(id) ON DELETE SET NULL
+            );
+        """)
+        row = self.db.execute("SELECT chat_id FROM active WHERE client=?", (client,)).fetchone()
+        self.current = (row and row[0]) or 0
+
+    def list_chats(self, query=""):
+        """Сортируем по последней реплике, ищем только по видимым сообщениям."""
+        query = query.strip().casefold()
+        condition = ""
+        params = ()
+        if query:
+            condition = """
+                HAVING MAX(instr(fold(question), ?) OR instr(fold(answer), ?)
+                           OR instr(note_text(notes), ?)) > 0
+            """
+            params = (query, query, query)
+        return self.db.execute("""
+            SELECT c.id, c.title FROM chats c JOIN turns t ON t.chat_id=c.id
+            GROUP BY c.id
+        """ + condition + " ORDER BY MAX(t.id) DESC", params).fetchall()
+
+    def _mark_active(self, chat_id):
+        self.db.execute("""
+            INSERT INTO active(client, chat_id) VALUES (?, ?)
+            ON CONFLICT(client) DO UPDATE SET chat_id=excluded.chat_id
+        """, (self.client, chat_id or None))
+
+    def select(self, chat_id):
+        with self.db:
+            if chat_id and not self.db.execute(
+                "SELECT 1 FROM chats WHERE id=?", (chat_id,)
+            ).fetchone():
+                raise ValueError("Чат не найден.")
+            self._mark_active(chat_id)
+        self.current = chat_id
+
+    def load(self, chat_id):
+        rows = self.db.execute("""
+            SELECT question, answer, kind, notes, actions
+            FROM turns WHERE chat_id=? ORDER BY id
+        """, (chat_id,))
+        for question, answer, kind, notes, actions in rows:
+            yield Turn(question, answer, kind, json.loads(notes), json.loads(actions))
+
+    def append(self, turn):
+        # Заголовок появляется только при первой отправке. Вопрос, ответ
+        # и следы работы инструментов записываются одной транзакцией.
+        chat_id = self.current
+        with self.db:
+            if not chat_id:
+                title = " ".join(turn.question.split())[:100]
+                chat_id = self.db.execute("INSERT INTO chats(title) VALUES (?)", (title,)).lastrowid
+                self._mark_active(chat_id)
+            self.db.execute("""
+                INSERT INTO turns(chat_id, question, answer, kind, notes, actions)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (chat_id, turn.question, turn.answer, turn.kind,
+                  json.dumps(turn.notes, ensure_ascii=False),
+                  json.dumps(turn.actions, ensure_ascii=False)))
+        self.current = chat_id
+
+    def close(self):
+        self.db.close()

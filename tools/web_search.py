@@ -1,4 +1,5 @@
 from ddgs import DDGS
+from tools import ToolSuccess
 
 
 MAX_RESULTS = 5
@@ -29,4 +30,4 @@ def web_search(query: str) -> str:
             f"{index}. {title}\n{body}\nИсточник: {href}"
         )
 
-    return "\n\n".join(lines)
+    return ToolSuccess("\n\n".join(lines))

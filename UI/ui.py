@@ -460,11 +460,7 @@ class ChatView(QWidget):
     def show_history(self, chats, current):
         self.history.clear()
         query = self.search.text().casefold().strip()
-        for key in reversed(chats):
-            messages = chats[key]
-            if not messages or not any(query in text.casefold() for _, text in messages):
-                continue
-            title = " ".join(messages[0][1].split())[:100]
+        for key, title in chats:
             item = QListWidgetItem(title, self.history)
             item.setData(Qt.ItemDataRole.UserRole, key)
             item.setToolTip(title)

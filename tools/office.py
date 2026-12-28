@@ -7,6 +7,7 @@ from pptx.util import Pt
 import os
 import re
 
+from tools import ToolSuccess
 from tools.workspace import (
     safe_path,
     backup_file,
@@ -95,7 +96,7 @@ def create_docx(
     note = _backup_note(path, existed)
     document.save(path)
 
-    return f"Word-документ создан: workspace/{filename}{note}"
+    return ToolSuccess(f"Word-документ создан: workspace/{filename}{note}")
 
 
 def create_xlsx(
@@ -130,7 +131,7 @@ def create_xlsx(
     note = _backup_note(path, existed)
     workbook.save(path)
 
-    return f"Excel-файл создан: workspace/{filename}{note}"
+    return ToolSuccess(f"Excel-файл создан: workspace/{filename}{note}")
 
 
 def _normalize_hex_color(hex_color: str) -> str:
@@ -261,4 +262,4 @@ def create_pptx(
     note = _backup_note(path, existed)
     presentation.save(path)
 
-    return f"PowerPoint-презентация создана: workspace/{filename}{note}"
+    return ToolSuccess(f"PowerPoint-презентация создана: workspace/{filename}{note}")

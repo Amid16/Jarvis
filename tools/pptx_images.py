@@ -2,6 +2,7 @@ from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE, PP_PLACEHOLDER
 from pptx.util import Pt
 
+from tools import ToolSuccess
 from tools.images import prepare_image, check_image_file, find_image
 from tools.workspace import (
     safe_existing_file,
@@ -247,7 +248,7 @@ def add_image_to_pptx(
     backup = backup_file(pptx_path)
     presentation.save(pptx_path)
 
-    return (
+    return ToolSuccess(
         f"Картинка workspace/{relative_to_workspace(find_image(image))} "
         f"добавлена на слайд {slide_number} презентации "
         f"workspace/{filename}. Прежняя версия презентации сохранена "

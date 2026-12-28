@@ -14,6 +14,7 @@ from config import (
     SHOW_TOKEN_USAGE,
     OLLAMA_TIMEOUT,
 )
+from ai.action_context import ActionContext
 from ai.provider import AIProvider
 from ai.prompts.loader import load_prompt
 from core.events import emit
@@ -585,8 +586,8 @@ RUN_AGENT_TOOL = {
             "подменяй один другим. Расширение картинки не "
             "выдумывай: если пользователь его не назвал, пиши "
             "имя как есть.\n\n"
-            "Агент не видит переписку и ничего не знает о "
-            "пользователе. Поэтому в task опиши задачу полностью и "
+            "Агент получает сводку своих действий в этом чате. "
+            "В task опиши задачу полностью и "
             "самодостаточно: что сделать, точные имена файлов, нужный "
             "текст или подробный план содержимого, цвета, расположение "
             "картинок, язык — всё важное из разговора. Если "
@@ -613,13 +614,14 @@ RUN_AGENT_TOOL = {
 
 class OllamaProvider(AIProvider):
 
-    def chat(self, messages: list[dict]) -> str:
+    def chat(self, messages: list[dict], *, actions: ActionContext | None = None) -> str:
         """
         Каждое сообщение сначала получает чат-модель (qwen3:8b).
         Если она сама решает, что нужно действие, она вызывает
         run_agent и пишет агенту задачу. Результат возвращается ей,
         и именно она отвечает пользователю.
         """
+        actions = actions or ActionContext()
         working_messages = list(messages)
 
         for _ in range(MAX_DELEGATIONS):
@@ -642,7 +644,7 @@ class OllamaProvider(AIProvider):
             for call in tool_calls:
                 working_messages.append({
                     "role": "tool",
-                    "content": self._delegate(call)
+                    "content": self._delegate(call, actions)
                 })
 
         # Слишком много передач подряд — просим ответить без агента.
@@ -655,7 +657,7 @@ class OllamaProvider(AIProvider):
         )
         return result["message"]["content"]
 
-    def _delegate(self, call: dict) -> str:
+    def _delegate(self, call: dict, actions: ActionContext) -> str:
         function = call.get("function", {})
         name = function.get("name")
         arguments = function.get("arguments", {})
@@ -679,7 +681,7 @@ class OllamaProvider(AIProvider):
         emit("status", "agent")
 
         try:
-            report = self._run_agent(task)
+            report = self._run_agent(task, actions)
         except Exception as error:
             emit("agent", f"Агент не справился: {error}", level="error")
             emit("status", "thinking")
@@ -691,11 +693,8 @@ class OllamaProvider(AIProvider):
 
         return report
 
-    def _run_agent(self, task: str) -> str:
-        """
-        Агент (qwen3:14b) видит только свой системный промпт и задачу,
-        написанную чат-моделью, а не всю переписку с пользователем.
-        """
+    def _run_agent(self, task: str, actions: ActionContext) -> str:
+        """Агент получает задачу и краткую сводку действий этого чата."""
         now = datetime.now().strftime("%d.%m.%Y, %H:%M")
 
         working_messages = [
@@ -706,9 +705,10 @@ class OllamaProvider(AIProvider):
                     f"Текущие дата и время: {now}."
                 )
             },
-            {"role": "user", "content": task}
+            {"role": "user", "content": actions.with_history(task)}
         ]
 
+        # Предыдущие действия не дают права повторной перезаписи.
         allow_overwrite = overwrite_allowed(task)
         tool_log = []
 
@@ -732,10 +732,10 @@ class OllamaProvider(AIProvider):
             for call in tool_calls:
                 tool_result = self._run_tool(call, allow_overwrite)
 
-                tool_log.append((
-                    call.get("function", {}).get("name"),
-                    tool_result
-                ))
+                function = call.get("function", {})
+                name = function.get("name")
+                actions.record(name, function.get("arguments", {}), tool_result)
+                tool_log.append((name, tool_result))
 
                 working_messages.append({
                     "role": "tool",

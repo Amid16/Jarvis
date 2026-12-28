@@ -10,6 +10,7 @@ from PyQt6.QtWidgets import QApplication, QMainWindow
 from config import USER_NAME, WORKSPACE_DIR
 from core.events import bus
 from core.jarvis import Jarvis
+from memory.chat_history import ChatHistory
 from UI.ui import ChatView
 
 
@@ -23,8 +24,9 @@ STATUS_TEXT = {
 class JarvisWorker(QObject):
     """Все обращения к ядру выполняются в рабочем потоке."""
 
-    ready = pyqtSignal()
-    reply_ready = pyqtSignal(object)
+    chat_loaded = pyqtSignal(int, list)
+    history_ready = pyqtSignal(str, list)
+    reply_ready = pyqtSignal(int, object)
     event_received = pyqtSignal(object)
     memories_ready = pyqtSignal(list)
     recording_started = pyqtSignal()
@@ -35,8 +37,6 @@ class JarvisWorker(QObject):
     def __init__(self):
         super().__init__()
         self.jarvis = None
-        self.contexts = {}
-        self.current = 0
 
     @pyqtSlot()
     def start(self):
@@ -44,26 +44,31 @@ class JarvisWorker(QObject):
         bus.console_enabled = False
         self.unsubscribe = bus.subscribe(self.event_received.emit)
         try:
-            self.jarvis = Jarvis(background_memory=True)
+            self.jarvis = Jarvis(background_memory=True, history=ChatHistory("window"))
         except Exception as error:
             self.failed.emit(f"Не удалось запустить JARVIS. {error}")
             return
-        self.ready.emit()
+        self.chat_loaded.emit(self.jarvis.chat_id, self.jarvis.transcript)
 
     @pyqtSlot(int)
     def switch(self, key):
-        # new_chat завершает анализ реплик и сбрасывает ожидающие подтверждения.
-        # Сохраняем контекст модели отдельно от текста, видимого в окне.
-        self.contexts[self.current] = self.jarvis.conversation
-        self.jarvis.new_chat()
-        if key in self.contexts:
-            self.jarvis.conversation = self.contexts.pop(key)
-        self.current = key
-        self.ready.emit()
+        try:
+            self.jarvis.open_chat(key)
+            self.chat_loaded.emit(self.jarvis.chat_id, self.jarvis.transcript)
+        except Exception as error:
+            self.failed.emit(f"Не удалось открыть чат. {error}")
+
+    @pyqtSlot(str)
+    def list_chats(self, query):
+        try:
+            self.history_ready.emit(query, self.jarvis.list_chats(query))
+        except Exception as error:
+            self.failed.emit(f"Не удалось загрузить историю. {error}")
 
     @pyqtSlot(str)
     def send(self, text):
-        self.reply_ready.emit(self.jarvis.handle_message(text))
+        reply = self.jarvis.handle_message(text)
+        self.reply_ready.emit(self.jarvis.chat_id, reply)
 
     @pyqtSlot()
     def list_memories(self):
@@ -102,6 +107,7 @@ class JarvisWorker(QObject):
 class MainWindow(QMainWindow):
     send_requested = pyqtSignal(str)
     switch_requested = pyqtSignal(int)
+    search_requested = pyqtSignal(str)
     memories_requested = pyqtSignal()
     dictate_requested = pyqtSignal(bool)
     stop_requested = pyqtSignal()
@@ -116,13 +122,12 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.view)
         self.setWindowIcon(self.view.windowIcon())
 
-        self.chats = {0: []}
         self.drafts = {}
         self.current = 0
         self.initialized = False
         self.closing = False
         self.recording = False
-        self.refresh_history()
+        self.view.show_history([], 0)
 
         self.thread = QThread(self)
         self.worker = JarvisWorker()
@@ -130,10 +135,12 @@ class MainWindow(QMainWindow):
         self.thread.started.connect(self.worker.start)
         self.send_requested.connect(self.worker.send)
         self.switch_requested.connect(self.worker.switch)
+        self.search_requested.connect(self.worker.list_chats)
         self.memories_requested.connect(self.worker.list_memories)
         self.dictate_requested.connect(self.worker.dictate)
         self.stop_requested.connect(self.worker.stop)
-        self.worker.ready.connect(self.on_ready)
+        self.worker.chat_loaded.connect(self.on_chat_loaded)
+        self.worker.history_ready.connect(self.on_history)
         self.worker.event_received.connect(self.on_event)
         self.worker.reply_ready.connect(self.on_reply)
         self.worker.failed.connect(self.on_failure)
@@ -163,17 +170,28 @@ class MainWindow(QMainWindow):
             self.view.set_status("Готов", ready=True)
 
     def refresh_history(self):
-        self.view.show_history(self.chats, self.current)
+        if self.initialized and not self.closing:
+            self.search_requested.emit(self.view.search.text())
+
+    def on_history(self, query, chats):
+        if query == self.view.search.text():
+            self.view.show_history(chats, self.current)
+
+    def on_chat_loaded(self, key, messages):
+        if self.initialized:
+            self.drafts[self.current] = self.view.line.toPlainText()
+        self.current = key
+        self.view.line.setPlainText(self.drafts.pop(key, ""))
+        self.view.show_chat(messages)
+        self.on_ready()
+        self.refresh_history()
 
     def new_chat(self):
         self.view.search.clear()
-        if not self.chats[self.current]:
+        if not self.current:
             self.view.line.setFocus()
             return
-        key = next((k for k, chat in self.chats.items() if not chat), len(self.chats))
-        self.chats[key] = []
-        self.switch_chat(key)
-        self.refresh_history()
+        self.switch_chat(0)
 
     def select_chat(self, item):
         key = item.data(Qt.ItemDataRole.UserRole)
@@ -182,19 +200,8 @@ class MainWindow(QMainWindow):
 
     def switch_chat(self, key):
         self.view.set_busy(True)
-        previous = self.chats[self.current]
-        if previous and previous[-1][0] == "confirmation":
-            previous.append(("note", "При смене чата удаление отменено."))
-        self.drafts[self.current] = self.view.line.toPlainText()
-        self.current = key
-        self.view.line.setPlainText(self.drafts.pop(key, ""))
-        self.view.show_chat(self.chats[key])
+        self.view.set_status("Открываю чат…")
         self.switch_requested.emit(key)
-
-    def append(self, role, text):
-        self.chats[self.current].append((role, text))
-        self.view.append_message(role, text)
-        self.refresh_history()
 
     def submit(self):
         text = self.view.line.toPlainText().strip()
@@ -203,14 +210,15 @@ class MainWindow(QMainWindow):
         self.view.line.clear()
         self.view.set_busy(True)
         self.view.set_status("Думаю…")
-        self.chats[self.current] = self.chats.pop(self.current)
-        self.append("user", text)
+        self.view.append_message("user", text)
         self.send_requested.emit(text)
 
-    def on_reply(self, reply):
+    def on_reply(self, key, reply):
+        self.current = key
         if reply.kind != "empty":
-            self.append("assistant" if reply.kind == "chat" else reply.kind, reply.text)
+            self.view.append_message("assistant" if reply.kind == "chat" else reply.kind, reply.text)
         self.on_ready()
+        self.refresh_history()
 
     def on_event(self, event):
         if self.closing:
@@ -218,7 +226,7 @@ class MainWindow(QMainWindow):
         if event.channel == "status":
             self.view.set_status(STATUS_TEXT.get(event.text, event.text), event.text == "idle")
         elif event.channel == "note":
-            self.append("note", event.text)
+            self.view.append_message("note", event.text)
 
     def request_memories(self):
         self.view.set_busy(True)

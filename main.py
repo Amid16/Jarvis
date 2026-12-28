@@ -9,6 +9,7 @@
 from config import JARVIS_NAME
 from core.events import bus
 from core.jarvis import Jarvis
+from memory.chat_history import ChatHistory
 
 
 def show_event(event):
@@ -39,7 +40,10 @@ def main():
 
     # background_memory=False: анализ диалога для памяти запускаем сами,
     # после ответа и озвучки — так порядок вывода остаётся прежним.
-    jarvis = Jarvis(background_memory=False)
+    jarvis = Jarvis(background_memory=False, history=ChatHistory("console"))
+    print("Команды истории — «чаты», «открой чат N», «новый чат».")
+    if jarvis.chat_id:
+        print(f"Продолжаем чат №{jarvis.chat_id}.")
     jarvis.preload_voice()
 
     bus.subscribe(show_event)
@@ -60,6 +64,29 @@ def main():
             jarvis.shutdown()
             print("JARVIS завершает работу.")
             break
+
+        command = user_message.strip().lower()
+        if command == "чаты":
+            chats = jarvis.list_chats()
+            for key, title in chats:
+                print(f"[{key}] {title}")
+            if not chats:
+                print("Сохранённых чатов пока нет.")
+            continue
+
+        if command == "новый чат":
+            jarvis.new_chat()
+            print("Открыт новый чат.")
+            continue
+
+        if command.startswith("открой чат "):
+            try:
+                jarvis.open_chat(int(command.removeprefix("открой чат ")))
+                for role, text in jarvis.transcript:
+                    print(f"{'Ты' if role == 'user' else JARVIS_NAME}: {text}")
+            except (ValueError, OverflowError):
+                print("Укажи номер из списка «чаты».")
+            continue
 
         reply = jarvis.handle_message(user_message)
 

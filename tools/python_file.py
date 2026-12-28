@@ -1,5 +1,6 @@
 import os
 
+from tools import ToolSuccess
 from tools.workspace import safe_path, backup_file, exists_refusal
 
 
@@ -25,7 +26,7 @@ def write_python_file(
     with open(path, "w", encoding="utf-8") as file:
         file.write(code)
 
-    return (
+    return ToolSuccess(
         f"Python-файл сохранён: workspace/{filename}.{note} "
         f"Он только записан на диск — JARVIS его не запускал."
     )

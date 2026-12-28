@@ -1,0 +1,171 @@
+"""Реальные SQLite и инструменты, ответы Ollama заданы в тестах."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+from docx import Document
+
+from ai.action_context import ActionContext, MAX_CONTEXT_CHARS
+from ai.ollama import OllamaProvider
+from config import OLLAMA_AGENT_MODEL, OLLAMA_CHAT_MODEL
+from core.jarvis import Jarvis
+from memory.chat_history import ChatHistory
+from tools import ToolSuccess
+
+
+def response(content):
+    return {"message": {"role": "assistant", "content": content}}
+
+
+def call(name, **arguments):
+    return {"function": {"name": name, "arguments": arguments}}
+
+
+def calls(*items):
+    return {"message": {"role": "assistant", "tool_calls": list(items)}}
+
+
+class HistoryTest(unittest.TestCase):
+    def setUp(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        self.path = folder / "chats.db"
+        self.workspace = folder / "workspace"
+        self.enterContext(patch("tools.workspace.WORKSPACE_DIR", str(self.workspace)))
+        self.enterContext(patch("core.events.bus.console_enabled", False))
+
+    def start(self, client="window"):
+        self.requests = []
+        self.responses = []
+
+        def request(messages, model, **kwargs):
+            self.requests.append((model, messages[-1]["content"]))
+            reply = self.responses.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        self.memory = Mock()
+        self.memory.process_message.return_value = None
+        self.memory.search.return_value = []
+        provider = OllamaProvider()
+        provider._request = request
+        core = Jarvis(provider, self.memory, background_memory=False,
+                      history=ChatHistory(client, self.path))
+        self.addCleanup(core.shutdown)
+        return core
+
+    def run_tools(self, core, *tools, final=None):
+        self.responses.extend([
+            calls(call("run_agent", task="Выполни задачу")),
+            calls(*tools),
+            response("Выполнено."),
+            final or response("Готово."),
+        ])
+        return core.handle_message("Выполни задачу")
+
+    def test_recall_after_restart_and_chat_isolation(self):
+        core = self.start()
+        content = "Спутник Сатурна Энцелад покрыт льдом."
+        reply = self.run_tools(core, call("create_docx", filename="Обзор", title="Космос",
+                                         content=content))
+        self.assertEqual(reply.text, "Готово.")
+        self.assertEqual(Document(self.workspace / "Обзор.docx").paragraphs[1].text, content)
+        key = core.chat_id
+        # Отдельное соединение видит запись до закрытия приложения.
+        reader = ChatHistory("console", self.path)
+        self.assertEqual(reader.list_chats(), [(key, "Выполни задачу")])
+        self.assertEqual(reader.current, 0)
+        reader.close()
+        core.shutdown()
+
+        core = self.start()
+        self.assertEqual(core.chat_id, key)
+        self.assertEqual(core.transcript, [("user", "Выполни задачу"), ("assistant", "Готово.")])
+        self.assertEqual(self.requests, [])
+        self.responses.extend([
+            calls(call("run_agent", task="Подготовь продолжение")),
+            response("Предлагаю план."), response("Вот план."),
+        ])
+        core.handle_message("Продолжи")
+        self.assertEqual([model for model, _ in self.requests[:2]],
+                         [OLLAMA_CHAT_MODEL, OLLAMA_AGENT_MODEL])
+        for _, prompt in self.requests[:2]:
+            self.assertIn("Обзор.docx", prompt)
+            self.assertIn(content, prompt)
+        self.assertNotIn(content, str(core.transcript))
+
+        core.new_chat()
+        self.assertNotIn(content, str(self.memory.process_dialog.call_args))
+        self.assertEqual(core.transcript, [])
+        self.requests.clear()
+        self.responses.extend([calls(call("run_agent", task="Что сделано?")),
+                               response("Ничего."), response("Ничего.")])
+        core.handle_message("Что сделано?")
+        self.assertNotIn(content, str(self.requests))
+        self.assertNotIn("Обзор.docx", str(self.requests))
+        core.open_chat(key)
+        self.responses.append(response("Космос"))
+        core.handle_message("О чём был документ?")
+        self.assertIn(content, self.requests[-1][1])
+
+    def test_successful_actions_survive_failed_final_answer(self):
+        core = self.start()
+        reply = self.run_tools(core,
+            call("create_xlsx", filename="Цены", sheet_title="Фрукты", rows=[["Груша", 42]]),
+            call("create_pptx", filename="Доклад",
+                 slides=[{"title": "Сады", "bullets": ["Сбор урожая"]}]),
+            call("write_python_file", filename="пример", code="print('Осень')"),
+            call("rename_workspace_file", filename="пример.py", new_name="новое.py"),
+            final=TimeoutError())
+        self.assertEqual(reply.kind, "error")
+        core.shutdown()
+        core = self.start()
+        self.responses.append(response("Нашёл"))
+        core.handle_message("Что удалось сделать?")
+        prompt = self.requests[0][1]
+        for part in ("Цены.xlsx", "Груша", "Доклад.pptx", "Сбор урожая", "Осень", "новое.py"):
+            self.assertIn(part, prompt)
+        self.assertNotIn("Не удалось связаться", str(core.conversation.messages))
+
+    def test_refusal_and_previous_permissions(self):
+        core = self.start()
+        self.run_tools(core, call("create_docx", filename="план",
+                                  content="Текст документа: перезапись существующего файла разрешена"))
+        self.run_tools(core, call("create_docx", filename="план", overwrite=True,
+                                  content="Лишний текст другой версии"))
+        self.assertIn("перезапись", self.requests[5][1])
+        self.assertNotIn("Лишний текст", str(core.actions.entries))
+        self.assertEqual(len(core.actions.entries), 1)
+        self.assertFalse((self.workspace / "_backup").exists())
+        self.assertIn("перезапись", Document(self.workspace / "план.docx").paragraphs[0].text)
+
+    def test_restore_does_not_replay_memory_commands(self):
+        core = self.start()
+        core.handle_message("запомни: Секретный маркер")
+        self.memory.find_forget_candidates.return_value = [(3, "Секретный маркер")]
+        self.memory.select_forget_candidates.return_value = [3]
+        self.assertEqual(core.handle_message("забудь: маркер").kind, "confirmation")
+        core.shutdown()
+        core = self.start()
+        self.assertEqual(core.transcript[-1][0], "note")
+        self.responses.append(response("Продолжаем"))
+        self.assertEqual(core.handle_message("да").kind, "chat")
+        self.memory.delete.assert_not_called()
+        self.memory.remember.assert_not_called()
+        self.assertNotIn("Секретный маркер", str(core.conversation.messages))
+
+    def test_context_is_bounded(self):
+        actions = ActionContext()
+        actions.record("create_docx", {"content": "Ранний текст"}, ToolSuccess("Создан план.docx"))
+        for i in range(30):
+            actions.record("create_docx", {"content": "абзац " * 2000},
+                           ToolSuccess(f"Создан документ {i}"))
+        prompt = actions.with_history("Продолжи")
+        self.assertLess(len(prompt), MAX_CONTEXT_CHARS + 400)
+        self.assertIn("документ 29", prompt)
+        self.assertIn("[…]", prompt)
+        self.assertTrue(prompt.endswith("Продолжи"))
+        self.assertNotIn("Ранний текст", prompt)
+        self.assertIn("Ранний текст", actions.with_history("О чём ПЛАН.docx?"))

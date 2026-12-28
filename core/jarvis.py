@@ -13,11 +13,13 @@
 (например, QThread), иначе оно «зависнет».
 """
 
+import sqlite3
 import threading
 import urllib.error
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from ai.action_context import ActionContext
 from ai.ollama import OllamaProvider
 from ai.prompts.loader import load_prompt
 from config import (
@@ -29,6 +31,7 @@ from config import (
 from core.context import Conversation
 from core.events import bus, emit
 from core.user import UserProfile
+from memory.chat_history import ChatHistory, Turn
 from memory.manager import MemoryManager
 
 
@@ -71,7 +74,8 @@ class Jarvis:
         provider=None,
         memory=None,
         user_name: str = None,
-        background_memory: bool = True
+        background_memory: bool = True,
+        history: ChatHistory | None = None
     ):
         """
         provider          — объект с методом chat(messages) -> str.
@@ -85,6 +89,7 @@ class Jarvis:
         """
         self.provider = provider or OllamaProvider()
         self.memory = memory or MemoryManager()
+        self.history = history or ChatHistory()
         self.user = UserProfile(user_name or USER_NAME)
         self.background_memory = background_memory
 
@@ -105,7 +110,7 @@ class Jarvis:
         self._voice_init_lock = threading.Lock()
         self._speak_lock = threading.Lock()
 
-        self._new_conversation()
+        self._restore_chat(self.history.current)
 
     # ------------------------------------------------------------------
     # Состояние
@@ -137,11 +142,48 @@ class Jarvis:
         if not self.busy:
             emit("status", "idle")
 
-    def _new_conversation(self):
-        self.conversation = Conversation(
+    @property
+    def chat_id(self):
+        return self.history.current
+
+    def list_chats(self, query=""):
+        with self._lock:
+            return self.history.list_chats(query)
+
+    def _restore_chat(self, chat_id):
+        """Разделяем видимую историю, контекст модели и подтверждённые действия."""
+        conversation = Conversation(
             system_prompt=load_prompt("chat"),
             user_context=self.user.get_context()
         )
+        actions = ActionContext()
+        transcript = []
+        for turn in self.history.load(chat_id):
+            transcript.extend(turn.visible())
+            actions.entries.extend(turn.actions)
+            if turn.kind == "chat":
+                conversation.add_user_message(turn.question)
+                conversation.add_assistant_message(turn.answer)
+
+        # Восстановление не запускает инструменты и не возобновляет удаление.
+        if transcript and transcript[-1][0] == "confirmation":
+            transcript.append(("note", "Запрос на удаление больше не действует."))
+        # При ошибке чтения или записи выбора окно остаётся в предыдущем чате.
+        if chat_id != self.chat_id:
+            self.history.select(chat_id)
+        self.conversation = conversation
+        self.actions = actions
+        self.transcript = transcript
+
+    def _save_turn(self, text, reply):
+        turn = Turn(text, reply.text, reply.kind, reply.notes, self.actions.take_pending())
+        self.transcript.extend(turn.visible())
+        try:
+            self.history.append(turn)
+        except sqlite3.Error as error:
+            # Ответ всё равно показываем: инструмент мог уже изменить файл.
+            emit("error", f"Не удалось сохранить историю: {error}", level="error")
+            emit("note", "Не удалось сохранить эту пару сообщений на диск.")
 
     # ------------------------------------------------------------------
     # Главный метод
@@ -170,10 +212,13 @@ class Jarvis:
         self._begin_work()
 
         try:
-            return self._handle(text)
-        except Exception as error:
-            emit("error", f"Необработанная ошибка: {error}", level="error")
-            return Reply(f"Что-то пошло не так: {error}", kind="error")
+            try:
+                reply = self._handle(text)
+            except Exception as error:
+                emit("error", f"Необработанная ошибка: {error}", level="error")
+                reply = Reply(f"Что-то пошло не так: {error}", kind="error")
+            self._save_turn(text, reply)
+            return reply
         finally:
             self._lock.release()
             self._end_work()
@@ -231,16 +276,20 @@ class Jarvis:
 
         memory_context = self._search_memory(text)
 
-        self.conversation.add_user_message(
-            self._build_user_message(text, memory_context)
-        )
+        # В истории храним исходный вопрос. Время, найденные личные факты
+        # и сводка инструментов добавляются только к текущему запросу.
+        self.conversation.add_user_message(text)
 
         emit("status", "thinking")
 
         try:
-            answer = self.provider.chat(
-                self.conversation.get_messages_trimmed(MAX_HISTORY_CHARS)
-            )
+            messages = self.conversation.get_messages_trimmed(MAX_HISTORY_CHARS)
+            request = self._build_user_message(text, memory_context)
+            messages[-1] = {"role": "user", "content": self.actions.with_history(request)}
+            if isinstance(self.provider, OllamaProvider):
+                answer = self.provider.chat(messages, actions=self.actions)
+            else:
+                answer = self.provider.chat(messages)
         except Exception as error:
             # Не оставляем в истории вопрос без ответа.
             self.conversation.messages.pop()
@@ -529,7 +578,12 @@ class Jarvis:
 
     def new_chat(self):
         """Начинает разговор заново. Долговременная память остаётся."""
+        self.open_chat(0)
+
+    def open_chat(self, chat_id):
+        """Завершает предыдущий диалог и открывает выбранный. 0 — пустой чат."""
         with self._lock:
+            self._restore_chat(chat_id)
             if self._messages_since_analysis > 0:
                 self._begin_work()
 
@@ -542,7 +596,6 @@ class Jarvis:
             self._dialog_log = []
             self._messages_since_analysis = 0
             self._analysis_due = False
-            self._new_conversation()
 
     def shutdown(self):
         """
@@ -569,6 +622,7 @@ class Jarvis:
             self.cancel_listening()
 
             self.memory.close()
+            self.history.close()
             self._closed = True
 
     # ------------------------------------------------------------------

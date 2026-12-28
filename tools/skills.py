@@ -1,5 +1,6 @@
 import os
 
+from tools import ToolSuccess
 from tools.workspace import safe_path
 
 
@@ -31,7 +32,7 @@ def draft_skill(filename: str, code: str, description: str) -> str:
     with open(path, "w", encoding="utf-8") as file:
         file.write(code)
 
-    return (
+    return ToolSuccess(
         f"Черновик навыка сохранён: "
         f"workspace/{SKILL_DRAFTS_DIR}/{filename}\n"
         f"Назначение: {description}\n"
