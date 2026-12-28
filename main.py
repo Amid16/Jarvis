@@ -20,7 +20,7 @@ def show_event(event):
     elif (
         event.channel == "status"
         and event.text == "thinking"
-        and event.data.get("previous") not in ("thinking", "agent")
+        and event.data.get("previous") not in ("thinking", "agent", "recall")
     ):
         print("\nJARVIS думает...\n")
 
@@ -98,7 +98,8 @@ def main():
         if reply.kind == "chat":
             jarvis.speak(reply.text)
 
-        jarvis.run_pending_analysis()
+        if jarvis.analysis_pending:
+            jarvis.run_pending_analysis()
 
 
 if __name__ == "__main__":

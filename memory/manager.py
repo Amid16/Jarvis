@@ -4,6 +4,27 @@ from memory.decision import MemoryDecision
 import re
 from core.events import emit
 from memory.deduplication import calculate_keyword_similarity, get_keywords
+from memory.memory_score import calculate_keyword_match, calculate_memory_score
+
+
+def select_relevant_facts(query: str, candidates) -> list[str]:
+    """Дополнительный отбор только для ответов чат-модели."""
+    # Код сравнения дублей и команда «найди:» по-прежнему видят исходную выдачу.
+    terms = re.sub(r"\bпользовател\w*\b", "", query, flags=re.IGNORECASE)
+    ranked = []
+    for _, content, _, similarity in candidates:
+        overlap = calculate_keyword_match(terms, content)
+        # При отсутствии общих слов оставляем лишь близкие по смыслу записи.
+        if not overlap and similarity < 0.80:
+            continue
+        score = calculate_memory_score(similarity, overlap)
+        ranked.append((score, content))
+
+    if not ranked:
+        return []
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    cutoff = ranked[0][0] - 0.12
+    return [content[:600] for score, content in ranked[:3] if score >= cutoff]
 
 
 # Факты, у которых может быть только ОДНО актуальное значение.

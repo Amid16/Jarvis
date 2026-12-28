@@ -1,6 +1,7 @@
 import json
 import re
 import urllib.request
+from collections.abc import Callable
 from datetime import datetime
 
 from config import (
@@ -534,8 +535,8 @@ TOOL_FUNCTIONS = {
 # Защита от зацикливания.
 MAX_AGENT_ROUNDS = 5
 
-# Сколько раз за один ответ чат-модель может отдать задачу агенту.
-MAX_DELEGATIONS = 3
+# Ограничиваем циклы вызовов инструментов в рамках одного ответа.
+MAX_CHAT_TOOL_ROUNDS = 3
 
 # Перезапись файла разрешена, только если об этом прямо сказано в задаче
 # (например, "перезапись существующего файла разрешена"). "Не" или "без"
@@ -552,9 +553,31 @@ def overwrite_allowed(task: str) -> bool:
         and not OVERWRITE_DENIAL.search(task)
     )
 
-# Единственный инструмент чат-модели (qwen3:8b). Это не "настоящий"
-# инструмент, а передача задачи агенту. Текст описания важен: именно
-# по нему модель решает, когда звать агента, а когда справиться самой.
+# Личную память может читать только чат-модель, без передачи задачи агенту.
+SEARCH_MEMORY_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "search_memory",
+        "description": (
+            "Ищет сохранённые факты о пользователе. Вызывай, когда для ответа "
+            "нужно вспомнить личный факт, предпочтение или прошлый проект, "
+            "которого нет в текущем диалоге. Для приветствий, общих вопросов "
+            "и работы с файлами без личного контекста поиск не нужен."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Тема поиска в нескольких словах, например «модель шуруповёрта».",
+                }
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+
 RUN_AGENT_TOOL = {
     "type": "function",
     "function": {
@@ -565,9 +588,8 @@ RUN_AGENT_TOOL = {
             "файлы Word, Excel, PowerPoint и Python-файлы в папке "
             "workspace; вставлять картинки из workspace в презентации "
             "и документы; смотреть список файлов и переименовывать "
-            "файлы в workspace. Это "
-            "ЕДИНСТВЕННЫЙ способ что-то реально сделать: сам ты не "
-            "можешь ни искать в интернете, ни создавать файлы.\n\n"
+            "файлы в workspace. Поиск личных воспоминаний выполняй "
+            "самостоятельно через search_memory.\n\n"
             "Вызывай ТОЛЬКО когда для ответа действительно нужно одно "
             "из этих действий. НЕ вызывай для: обычного разговора, "
             "объяснений, советов, мнений, шуток, вопросов, на которые "
@@ -614,21 +636,24 @@ RUN_AGENT_TOOL = {
 
 class OllamaProvider(AIProvider):
 
-    def chat(self, messages: list[dict], *, actions: ActionContext | None = None) -> str:
-        """
-        Каждое сообщение сначала получает чат-модель (qwen3:8b).
-        Если она сама решает, что нужно действие, она вызывает
-        run_agent и пишет агенту задачу. Результат возвращается ей,
-        и именно она отвечает пользователю.
-        """
+    def chat(
+        self, messages: list[dict], *, actions: ActionContext | None = None,
+        search_memory: Callable[[str], list[str]] | None = None,
+    ) -> str:
+        """Чат-модель сама решает, нужны ли личная память и помощь агента."""
         actions = actions or ActionContext()
         working_messages = list(messages)
+        tools = [RUN_AGENT_TOOL]
+        if search_memory is not None:
+            tools.append(SEARCH_MEMORY_TOOL)
+        # Повторный вызов с тем же запросом не требует нового эмбеддинга.
+        recalled = {}
 
-        for _ in range(MAX_DELEGATIONS):
+        for _ in range(MAX_CHAT_TOOL_ROUNDS):
             result = self._request(
                 working_messages,
                 model=OLLAMA_CHAT_MODEL,
-                tools=[RUN_AGENT_TOOL],
+                tools=tools,
                 temperature=CHAT_TEMPERATURE,
                 num_ctx=CHAT_NUM_CTX
             )
@@ -642,12 +667,22 @@ class OllamaProvider(AIProvider):
             working_messages.append(message)
 
             for call in tool_calls:
+                function = call.get("function", {})
+                name = function.get("name")
+                arguments = function.get("arguments", {})
+                if name == "search_memory" and search_memory is not None:
+                    content = self._recall(arguments, search_memory, recalled)
+                elif name == "run_agent":
+                    content = self._delegate(call, actions)
+                else:
+                    content = f"Неизвестный инструмент: {name}"
                 working_messages.append({
                     "role": "tool",
-                    "content": self._delegate(call, actions)
+                    "tool_name": name,
+                    "content": content,
                 })
 
-        # Слишком много передач подряд — просим ответить без агента.
+        # Последний запрос без инструментов, чтобы исключить зацикливание.
         result = self._request(
             working_messages,
             model=OLLAMA_CHAT_MODEL,
@@ -657,17 +692,32 @@ class OllamaProvider(AIProvider):
         )
         return result["message"]["content"]
 
+    def _recall(self, arguments, search_memory, recalled):
+        query = arguments.get("query") if isinstance(arguments, dict) else None
+        if not isinstance(query, str) or not query.strip():
+            return "Укажи непустую тему поиска в query."
+        query = " ".join(query.split())
+        key = query.casefold()
+        if key in recalled:
+            return recalled[key]
+        if len(recalled) >= MAX_CHAT_TOOL_ROUNDS:
+            return "Лимит поиска исчерпан. Ответь по имеющимся данным."
+
+        emit("tools", "Поиск в долговременной памяти", name="search_memory")
+        emit("status", "recall")
+        try:
+            facts = search_memory(query)
+            result = json.dumps({"facts": facts}, ensure_ascii=False)
+        except Exception as error:
+            emit("memory", f"Поиск не удался: {error}", level="warning")
+            result = "Поиск в памяти недоступен. Не придумывай личные факты."
+        finally:
+            emit("status", "thinking")
+        recalled[key] = result
+        return result
+
     def _delegate(self, call: dict, actions: ActionContext) -> str:
-        function = call.get("function", {})
-        name = function.get("name")
-        arguments = function.get("arguments", {})
-
-        if name != "run_agent":
-            return (
-                f"Неизвестный инструмент: {name}. Тебе доступен только "
-                f"run_agent — передай задачу агенту через него."
-            )
-
+        arguments = call["function"].get("arguments", {})
         task = str(arguments.get("task", "")).strip()
 
         if not task:

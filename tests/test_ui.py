@@ -25,8 +25,8 @@ class ChatTest(unittest.TestCase):
         folder = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch("memory.chat_history.HISTORY_PATH", folder / "chats.db"))
         self.enterContext(patch("memory.database.DATABASE_PATH", ":memory:"))
-        self.enterContext(patch("memory.embeddings.EmbeddingProvider.embed", return_value=[1.0]))
-        self.enterContext(patch("memory.decision.MemoryDecision.extract_facts", return_value=[]))
+        self.embed = self.enterContext(patch("memory.embeddings.EmbeddingProvider.embed", return_value=[1.0]))
+        self.extract = self.enterContext(patch("memory.decision.MemoryDecision.extract_facts", return_value=[]))
         self.chat = self.enterContext(patch("ai.ollama.OllamaProvider.chat", return_value="**Ответ**"))
         self.addCleanup(self.close_window)
         self.start_window()
@@ -120,6 +120,27 @@ class ChatTest(unittest.TestCase):
         self.assertIn("Тестовый факт", dialog.findChild(QTextBrowser).toPlainText())
         dialog.close()
         self.chat.assert_not_called()
+
+    def test_background_memory_waits_for_four_user_messages(self):
+        self.extract.return_value = ["Пользователь изучает Python"]
+        self.send("Я изучаю Python")
+        self.send("Что такое цикл?")
+        self.send("Покажи пример")
+        self.close_window()
+        self.extract.assert_not_called()
+        self.embed.assert_not_called()
+        self.start_window()
+        self.send("Продолжай")
+        self.wait_for(lambda: self.extract.called)
+        self.send("Спасибо")
+        self.close_window()
+        self.extract.assert_called_once()
+        dialog = self.extract.call_args.args[0].splitlines()
+        self.assertEqual(len(dialog), 8)
+        self.assertEqual(dialog[0], "User: Я изучаю Python")
+        self.assertEqual(dialog[-2], "User: Продолжай")
+        self.assertTrue(self.embed.called)
+        self.assertNotIn("Пользователь изучает Python", str(self.chat.call_args.args[0]))
 
     def test_dictation_inserts_text_without_sending(self):
         with patch("core.jarvis.Jarvis.start_listening"), \

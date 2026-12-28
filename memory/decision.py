@@ -270,7 +270,10 @@ Rules:
   Example: if the user wrote "Makita DDF484", the fact must contain
   exactly "Makita DDF484", not a similar-looking number.
 - Do not guess. If unsure, return an empty list.
-- Each fact is ONE short sentence in Russian that starts with "Пользователь".
+- For the user's name use "Имя пользователя: <name>". For their place
+  of residence use "Пользователь живёт в <place>". Keep only the latest
+  explicit value if the user corrects either one during the dialog.
+- For other facts use ONE short sentence in Russian starting with "Пользователь".
 - Return at most 3 facts.
 
 Return ONLY valid JSON:

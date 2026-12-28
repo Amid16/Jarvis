@@ -32,14 +32,7 @@ from core.context import Conversation
 from core.events import bus, emit
 from core.user import UserProfile
 from memory.chat_history import ChatHistory, Turn
-from memory.manager import MemoryManager
-
-
-MEMORY_NOTES = {
-    "NEW": "Новая информация сохранена в память.",
-    "UPDATE": "Похоже, информация изменилась. Я обновил старую запись.",
-    "DUPLICATE": "Я уже это знаю.",
-}
+from memory.manager import MemoryManager, select_relevant_facts
 
 
 @dataclass
@@ -101,8 +94,6 @@ class Jarvis:
 
         self._analysis_due = False
         self._analysis_running = False
-        self._messages_since_analysis = 0
-        self._dialog_log = []
         self._pending_forget = None
 
         self._tts = None
@@ -123,7 +114,7 @@ class Jarvis:
 
     @property
     def status(self) -> str:
-        """idle, thinking, agent, memory, listening, transcribing, speaking"""
+        """idle, thinking, agent, memory, recall, listening, transcribing, speaking"""
         return bus.status
 
     def _begin_work(self):
@@ -158,10 +149,12 @@ class Jarvis:
         )
         actions = ActionContext()
         transcript = []
+        chat_turns = 0
         for turn in self.history.load(chat_id):
             transcript.extend(turn.visible())
             actions.entries.extend(turn.actions)
             if turn.kind == "chat":
+                chat_turns += 1
                 conversation.add_user_message(turn.question)
                 conversation.add_assistant_message(turn.answer)
 
@@ -174,6 +167,8 @@ class Jarvis:
         self.conversation = conversation
         self.actions = actions
         self.transcript = transcript
+        # Счётчик относится к чату, включая реплики до переключения и перезапуска.
+        self._chat_turns = chat_turns
 
     def _save_turn(self, text, reply):
         turn = Turn(text, reply.text, reply.kind, reply.notes, self.actions.take_pending())
@@ -213,6 +208,10 @@ class Jarvis:
 
         try:
             try:
+                # Если новый запрос обогнал фоновый поток, сначала обрабатываем
+                # уже готовую восьмёрку, пока окно анализа не сдвинулось.
+                if self._analysis_due:
+                    self.run_pending_analysis()
                 reply = self._handle(text)
             except Exception as error:
                 emit("error", f"Необработанная ошибка: {error}", level="error")
@@ -265,29 +264,19 @@ class Jarvis:
     # ------------------------------------------------------------------
 
     def _chat(self, text: str) -> Reply:
-        notes = []
-
-        memory_result = self._auto_memory(text)
-        note = MEMORY_NOTES.get(memory_result)
-
-        if note:
-            notes.append(note)
-            emit("note", note)
-
-        memory_context = self._search_memory(text)
-
-        # В истории храним исходный вопрос. Время, найденные личные факты
-        # и сводка инструментов добавляются только к текущему запросу.
         self.conversation.add_user_message(text)
 
         emit("status", "thinking")
 
         try:
             messages = self.conversation.get_messages_trimmed(MAX_HISTORY_CHARS)
-            request = self._build_user_message(text, memory_context)
+            now = datetime.now().strftime("%d.%m.%Y, %H:%M")
+            request = f"Текущие дата и время: {now}.\n\nВопрос пользователя:\n{text}"
             messages[-1] = {"role": "user", "content": self.actions.with_history(request)}
             if isinstance(self.provider, OllamaProvider):
-                answer = self.provider.chat(messages, actions=self.actions)
+                answer = self.provider.chat(
+                    messages, actions=self.actions, search_memory=self._search_memory
+                )
             else:
                 answer = self.provider.chat(messages)
         except Exception as error:
@@ -298,63 +287,20 @@ class Jarvis:
 
             return Reply(
                 self._explain_error(error),
-                kind="error",
-                notes=notes
+                kind="error"
             )
 
         self.conversation.add_assistant_message(answer)
 
-        self._dialog_log.append(("User", text))
-        self._dialog_log.append(("Assistant", answer[:300]))
-        self._messages_since_analysis += 1
+        self._chat_turns += 1
+        self._analysis_due = self._chat_turns % MEMORY_ANALYZE_EVERY == 0
 
-        if self._messages_since_analysis >= MEMORY_ANALYZE_EVERY:
-            self._analysis_due = True
+        return Reply(answer, kind="chat")
 
-        return Reply(answer, kind="chat", notes=notes)
-
-    def _build_user_message(self, text: str, memory_context) -> str:
-        current_time = datetime.now().strftime("%d.%m.%Y, %H:%M")
-        time_line = f"Текущие дата и время: {current_time}.\n\n"
-
-        if not memory_context:
-            return f"{time_line}Вопрос пользователя:\n{text}"
-
-        memory_text = "\n".join(f"- {item[1]}" for item in memory_context)
-
-        return (
-            f"{time_line}"
-            f"Записи из долговременной памяти пользователя. "
-            f"Они могут быть не связаны с вопросом. "
-            f"Используй их только если они действительно "
-            f"относятся к вопросу, иначе игнорируй их "
-            f"и не упоминай:\n"
-            f"{memory_text}\n\n"
-            f"Вопрос пользователя:\n"
-            f"{text}"
-        )
-
-    def _auto_memory(self, text: str):
-        try:
-            return self.memory.process_message(text)
-        except Exception as error:
-            emit(
-                "memory",
-                f"Не удалось обработать память: {error}",
-                level="warning"
-            )
-            return None
-
-    def _search_memory(self, text: str):
-        try:
-            return self.memory.search(text, limit=3)
-        except Exception as error:
-            emit(
-                "memory",
-                f"Не удалось найти в памяти: {error}",
-                level="warning"
-            )
-            return []
+    def _search_memory(self, query: str) -> list[str]:
+        """Вызывается только по явному запросу search_memory от чат-модели."""
+        candidates = self.memory.search(query, limit=10)
+        return select_relevant_facts(query, candidates)
 
     def _explain_error(self, error: Exception) -> str:
         if isinstance(error, urllib.error.HTTPError):
@@ -543,7 +489,6 @@ class Jarvis:
             finally:
                 self._analysis_running = False
                 self._analysis_due = False
-                self._messages_since_analysis = 0
                 self._end_work()
 
     def _start_background_analysis(self):
@@ -554,11 +499,12 @@ class Jarvis:
         ).start()
 
     def _analyze_dialog(self):
-        recent = self._dialog_log[-MEMORY_DIALOG_WINDOW:]
-
+        # В conversation есть только системные сообщения и исходные пары
+        # вопрос/ответ. Временные результаты инструментов туда не попадают.
+        recent = self.conversation.messages[-MEMORY_DIALOG_WINDOW:]
         dialog_text = "\n".join(
-            f"{role}: {text}"
-            for role, text in recent
+            f"{message['role'].capitalize()}: {message['content']}"
+            for message in recent if message["role"] in ("user", "assistant")
         )
 
         emit("status", "memory")
@@ -583,40 +529,18 @@ class Jarvis:
     def open_chat(self, chat_id):
         """Завершает предыдущий диалог и открывает выбранный. 0 — пустой чат."""
         with self._lock:
+            if self._analysis_due:
+                self.run_pending_analysis()
             self._restore_chat(chat_id)
-            if self._messages_since_analysis > 0:
-                self._begin_work()
-
-                try:
-                    self._analyze_dialog()
-                finally:
-                    self._end_work()
-
             self._pending_forget = None
-            self._dialog_log = []
-            self._messages_since_analysis = 0
-            self._analysis_due = False
 
     def shutdown(self):
-        """
-        Корректно завершает работу: дожидается текущего запроса,
-        сохраняет в память последние реплики, закрывает базу.
-        """
+        """Завершает только уже назначенный анализ и закрывает обе базы."""
         with self._lock:
             if self._closed:
                 return
-
-            if self._messages_since_analysis > 0:
-                emit("memory", "Анализирую диалог перед выходом...")
-                self._begin_work()
-
-                try:
-                    self._analyze_dialog()
-                finally:
-                    self._end_work()
-
-            self._analysis_due = False
-            self._messages_since_analysis = 0
+            if self._analysis_due:
+                self.run_pending_analysis()
 
             self.stop_speaking()
             self.cancel_listening()

@@ -7,7 +7,7 @@
 
 Каналы событий (channel):
   agent, tools, ollama, memory, stt, tts, error — технические сообщения
-  status — состояние JARVIS (text = idle, thinking, agent, memory,
+  status — состояние JARVIS (text = idle, thinking, agent, memory, recall,
            listening, transcribing, speaking)
   note   — короткая пометка для пользователя ("Новая информация
            сохранена в память.")

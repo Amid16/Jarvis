@@ -47,7 +47,6 @@ class HistoryTest(unittest.TestCase):
             return reply
 
         self.memory = Mock()
-        self.memory.process_message.return_value = None
         self.memory.search.return_value = []
         provider = OllamaProvider()
         provider._request = request
@@ -97,7 +96,7 @@ class HistoryTest(unittest.TestCase):
         self.assertNotIn(content, str(core.transcript))
 
         core.new_chat()
-        self.assertNotIn(content, str(self.memory.process_dialog.call_args))
+        self.memory.process_dialog.assert_not_called()
         self.assertEqual(core.transcript, [])
         self.requests.clear()
         self.responses.extend([calls(call("run_agent", task="Что сделано?")),
