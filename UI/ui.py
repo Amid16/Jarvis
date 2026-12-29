@@ -376,7 +376,7 @@ class ChatView(QWidget):
         self.sidebar = QFrame()
         self.sidebar.setObjectName("sidebar")
         self.sidebar.setFixedWidth(235)
-        self._build_sidebar(user_name, light)
+        self._build_sidebar(user_name)
         window.addWidget(self.sidebar)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setHandleWidth(9)
@@ -451,8 +451,13 @@ class ChatView(QWidget):
             widget.setFixedHeight(34 if style == "nav" else 32)
         return widget
 
-    def _change_theme(self, light):
+    def _theme_label(self):
+        return "Тёмная тема" if self.theme.light else "Светлая тема"
+
+    def _change_theme(self):
+        light = not self.theme.light
         self.theme.set_light(light)
+        self.light_theme.setText(self._theme_label())
         self.setStyleSheet(self.theme.style(STYLE))
         self.browser_panel.setStyleSheet(self.theme.style(self.browser_panel.STYLE))
         self.preview.setStyleSheet(self.theme.style(self.preview.STYLE))
@@ -468,7 +473,7 @@ class ChatView(QWidget):
         if self.settings.status() != QSettings.Status.NoError:
             self.warn("Тема изменена, но сохранить её для следующего запуска не удалось.")
 
-    def _build_sidebar(self, user_name, light):
+    def _build_sidebar(self, user_name):
         column = layout(self.sidebar, margins=(8, 10, 8, 0), gap=1)
         top = layout(row=True, margins=(8, 0, 0, 10))
         logo = QLabel()
@@ -517,10 +522,8 @@ class ChatView(QWidget):
         bottom.addWidget(self.options)
         column.addWidget(profile)
         menu = QMenu(self)
-        self.light_theme = menu.addAction("Светлая тема")
-        self.light_theme.setCheckable(True)
-        self.light_theme.setChecked(light)
-        self.light_theme.toggled.connect(self._change_theme)
+        self.light_theme = menu.addAction(self._theme_label())
+        self.light_theme.triggered.connect(self._change_theme)
         self.show_hints = menu.addAction("Быстрые подсказки")
         self.show_hints.setCheckable(True)
         self.show_hints.setChecked(True)

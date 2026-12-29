@@ -29,16 +29,19 @@ RUN_AGENT_TOOL = _tool(
     {"task": _text("Полная задача на русском с именами, форматом, содержанием и уточнениями.")}, "task",
 )
 BROWSER_TOOL = _tool(
-    "browser", "Один шаг во встроенном браузере. read читает вкладку, open открывает сайт, "
-    "click нажимает элемент, fill заполняет поле, enter нажимает Enter, "
-    "handoff передаёт управление для ручного входа.",
+    "browser", "Один шаг в браузере JARVIS. read читает текущую вкладку. open открывает URL. "
+    "find прокручивает к элементу по подписи. click нажимает кнопку или ссылку, hover раскрывает меню, "
+    "open_link открывает ссылку по id в новой вкладке. fill вводит текст, enter нажимает Enter. "
+    "list_tabs показывает вкладки, switch_tab выбирает, close_tab закрывает. handoff для ручного входа.",
     {
         "action": {"type": "string", "enum": [
-            "open", "read", "click", "fill", "enter", "scroll_down", "scroll_up", "back", "handoff"
+            "open", "read", "find", "click", "hover", "open_link", "fill", "enter", "scroll_down",
+            "scroll_up", "back", "list_tabs", "switch_tab", "close_tab", "handoff"
         ]},
-        "url": _text("HTTPS-адрес для open"),
-        "element": {"type": "integer", "description": "id из последнего снимка"},
-        "text": _text("Текст для fill"),
+        "url": _text("Полный HTTPS-адрес для open"),
+        "element": {"type": "integer", "description": "id из elements активной вкладки, для click, hover, open_link, fill, enter"},
+        "tab_id": {"type": "integer", "description": "Номер вкладки из list_tabs или снимка, для switch_tab и close_tab"},
+        "text": _text("Часть подписи для find или текст для fill"),
     }, "action",
 )
 

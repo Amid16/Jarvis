@@ -5,6 +5,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 import threading
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import Mock, patch
 
 from ai.ollama import MAX_BROWSER_STEPS, OllamaProvider
@@ -28,6 +29,22 @@ def step(action, **args):
 
 
 class BrowserTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("config.OLLAMA_BROWSER_MODEL", "", create=True))
+
+    def test_missing_vision_model_explains_how_to_restore_text_mode(self):
+        browser = Mock()
+        browser.gate.cancelled = False
+        browser.run.return_value = "Снимок"
+        browser.image = None
+        with patch("config.OLLAMA_BROWSER_MODEL", "missing"):
+            provider = OllamaProvider(browser=browser)
+        provider.read_tab = True
+        provider._request = Mock(side_effect=HTTPError("", 404, "missing", {}, None))
+        with self.assertRaisesRegex(RuntimeError, "OLLAMA_BROWSER_MODEL"):
+            provider.chat([])
+        browser.run.assert_called_once()
+
     def test_profile_and_address_bar(self):
         self.assertEqual(profile_path().name, "WebEngineProfile")
         self.assertEqual(address_url("books.test/items").toString(), "https://books.test/items")
@@ -130,6 +147,7 @@ class ChromiumTest(unittest.TestCase):
     def setUp(self):
         from UI.browser_view import WebPage, QWebEngineProfile
 
+        self.enterContext(patch("config.OLLAMA_BROWSER_MODEL", "", create=True))
         self.enterContext(patch("UI.browser_view.create_profile", QWebEngineProfile))
         # setHtml использует data: только для тестовых документов.
         accept = WebPage.acceptNavigationRequest
@@ -316,3 +334,188 @@ class ChromiumTest(unittest.TestCase):
         self.assertIn("https://other.test", data)
         self.assertNotIn("private=value", data)
         self.assertEqual([e[0] for e in self.events].count("confirm"), 3)
+
+    def test_find_offscreen_native_click_after_hover_at_zoom(self):
+        self.load("""
+            <meta charset="utf-8"><button>Один</button>
+            <div style="height:1500px"></div>
+            <span id="label">Следующий раздел</span>
+            <button aria-labelledby="label" style="width:76px;height:40px"
+                    onpointerenter="window.over=event.isTrusted"
+                    onpointerdown="window.down=window.over && event.isTrusted"
+                    onclick="if(window.down) document.querySelector('main').innerText='Готово'">→</button>
+            <main></main>
+        """)
+        self.pane.zoom(.4)
+        self.assertNotIn("Следующий", self.run_step({"action": "read"}))
+        found = json.loads(self.run_step({"action": "find", "text": "следующ"}))
+        self.assertEqual(found["elements"], [{"kind": "button", "label": "Следующий раздел", "id": 1}])
+        self.assertIn("Готово", self.run_step({"action": "click", "element": 1}))
+
+    def test_hover_opens_menu_and_click_does_not_hit_overlay(self):
+        self.load("""
+            <div role="button" onpointerenter="document.querySelector('main').hidden=false">Меню</div>
+            <main hidden>Разделы</main>
+            <button onclick="window.pressed=true">Дальше</button>
+        """)
+        self.run_step({"action": "read"})
+        self.assertIn("Разделы", self.run_step({"action": "hover", "element": 1}))
+        self.js("""document.body.insertAdjacentHTML('beforeend',
+            '<div style="position:fixed;inset:0" onclick="window.pressed=true"></div>')""")
+        self.assertIn("пропущено", self.run_step({"action": "click", "element": 2}))
+        self.assertFalse(self.js("!!window.pressed"))
+
+    def test_hover_changing_target_cancels_the_click(self):
+        self.load("""<button onpointerenter="this.textContent='Купить'"
+                            onclick="window.pressed=true">Дальше</button>""")
+        self.run_step({"action": "read"})
+        self.assertIn("пропущено", self.run_step({"action": "click", "element": 1}))
+        self.assertFalse(self.js("!!window.pressed"))
+
+    def test_enter_submits_once_from_the_verified_field(self):
+        self.load("""
+            <form onsubmit="event.preventDefault(); window.count++">
+              <input aria-label="Поиск" onkeydown="window.pressed=event.key + ':' + event.isTrusted">
+            </form><script>window.count=0</script>
+        """)
+        self.run_step({"action": "read"})
+        self.run_step({"action": "fill", "element": 1, "text": "запрос"})
+        self.run_step({"action": "enter", "element": 1})
+        self.assertEqual(self.js("window.pressed"), "Enter:true")
+        self.assertEqual(self.js("window.count"), 1)
+
+    def test_link_and_tab_management_by_stable_ids(self):
+        from UI.browser_view import WebTab
+        first = json.loads(self.run_step({"action": "read"}))
+        link = next(el for el in first["elements"] if el["kind"] == "link")
+        self.assertEqual(link["destination"], "https://other.test")
+        self.assertNotIn("private=value", str(first))
+        opened = []
+
+        def local_page(tab, url):
+            opened.append(url.toString())
+            tab.setHtml("<title>Books</title><h1>Another page</h1>", url)
+
+        with patch.object(WebTab, "setUrl", local_page):
+            second = json.loads(self.run_step({"action": "open_link", "element": link["id"]}))
+        self.assertEqual(opened, ["https://other.test/account?private=value"])
+        self.assertNotEqual(first["tab_id"], second["tab_id"])
+        self.assertEqual(second["site"], "https://other.test")
+        tabs = json.loads(self.run_step({"action": "list_tabs"}))["tabs"]
+        self.assertNotIn("private=value", str(tabs))
+        self.assertEqual([t["active"] for t in tabs], [False, True])
+        self.assertEqual(tabs[1]["title"], "Books")
+        self.assertIn("Каталог книг", self.run_step({"action": "switch_tab", "tab_id": first["tab_id"]}))
+        self.assertIn("закрыта", self.run_step({"action": "close_tab", "tab_id": first["tab_id"]}))
+        self.assertEqual(self.pane.active().number, second["tab_id"])
+        self.assertIn("list_tabs", self.run_step({"action": "switch_tab", "tab_id": first["tab_id"]}))
+        self.assertIn("последняя", self.run_step({"action": "close_tab", "tab_id": second["tab_id"]}))
+        self.browser.finish_turn()
+        self.assertFalse(self.browser.known_tabs)
+
+    def test_click_follows_a_new_popup_and_reads_its_contents(self):
+        self.load("""
+            <button onclick="const next=window.open('/lesson', '_blank')">Далее</button>
+        """)
+        # Перехват только тестовой навигации. Само окно создаёт Chromium при клике.
+        from UI.browser_view import WebPage
+        from PyQt6.QtCore import QTimer
+        accept = WebPage.acceptNavigationRequest
+
+        def local_page(page, url, kind, main):
+            if main and url.path() == "/lesson" and url.scheme() == "https":
+                QTimer.singleShot(0, lambda: page.setHtml("<h1>Lesson 2</h1>", url))
+                return False
+            return accept(page, url, kind, main)
+
+        first = json.loads(self.run_step({"action": "read"}))
+        with patch.object(WebPage, "acceptNavigationRequest", local_page):
+            second = json.loads(self.run_step({"action": "click", "element": 1}))
+        self.assertIn("Lesson 2", second["text"])
+        self.assertNotEqual(first["tab_id"], second["tab_id"])
+        self.assertEqual(self.pane.tabs.count(), 2)
+
+    def test_vision_payload_is_opt_in_and_only_the_latest_image_is_sent(self):
+        import base64
+        from PyQt6.QtGui import QImage
+        self.load("""<h1>Lesson 1</h1><button onclick="document.querySelector('h1').innerText='Lesson 2'">
+            Continue</button>""")
+        with patch("config.OLLAMA_BROWSER_MODEL", "vision-test"):
+            provider = OllamaProvider(browser=self.browser)
+        provider.read_tab = True
+        requests = []
+
+        def request(messages, model, tools, **kwargs):
+            self.assertEqual(model, "vision-test")
+            images = [image for message in messages for image in message.get("images", [])]
+            self.assertEqual(len(images), 1)
+            self.assertEqual(messages[-1]["role"], "user")
+            self.assertNotIn("image", json.loads(messages[-2]["content"]))
+            frame = QImage.fromData(base64.b64decode(images[0]))
+            self.assertFalse(frame.isNull())
+            self.assertLessEqual(frame.width(), 1120)
+            requests.append(images[0])
+            return step("click", element=1) if len(requests) == 1 else {"message": {"content": "Готово"}}
+
+        provider._request = request
+        messages = [{"role": "user", "content": "Открой следующий урок"}]
+        self.assertEqual(self.invoke(provider.chat, messages), "Готово")
+        self.assertEqual(len(messages), 1)
+        self.assertNotEqual(requests[0], requests[1])
+        self.assertIsNone(self.browser.image)
+        self.assertIn("снимки", self.events[0][1])
+        self.assertNotIn(requests[0], str(self.events))
+
+    def test_no_capture_for_text_model_or_private_form(self):
+        with patch.object(self.pane, "_capture") as capture:
+            self.browser.vision = True
+            response = self.run_step({"action": "read"})
+            self.assertNotIn("скрытое значение", response)
+            self.assertIsNone(self.browser.image)
+            self.browser.finish_turn()
+            self.browser.vision = False
+            self.load("<h1>Публичная страница</h1>")
+            self.run_step({"action": "read"})
+            capture.assert_not_called()
+
+    def test_blank_tab_does_not_require_login(self):
+        self.pane.add_blank()
+        self.assertIn("open", self.run_step({"action": "read"}))
+        self.assertFalse(any(kind == "manual" for kind, _ in self.events))
+
+    def test_delayed_page_update_is_read_without_a_second_click(self):
+        self.load("""<button onclick="window.count++;setTimeout(() => {
+                     document.querySelector('main').innerText='Loaded';},450)">Next</button>
+                     <main></main><script>window.count=0</script>""")
+        self.run_step({"action": "read"})
+        self.assertIn("Loaded", self.run_step({"action": "click", "element": 1}))
+        self.assertEqual(self.js("window.count"), 1)
+
+    def test_native_fill_replaces_value_and_triggers_input_in_editor(self):
+        self.load("""<textarea oninput="window.typed=event.isTrusted">старый текст</textarea>
+            <div contenteditable>старый текст</div>""")
+        self.run_step({"action": "read"})
+        for key in (1, 2):
+            self.run_step({"action": "fill", "element": key, "text": "Привет, мир!"})
+        self.assertTrue(self.js("window.typed"))
+        self.assertEqual(self.js("document.querySelector('textarea').value"), "Привет, мир!")
+        self.assertEqual(self.js("document.querySelector('div').innerText"), "Привет, мир!")
+
+    def test_find_matches_a_visible_control_beyond_first_thirty(self):
+        self.load("<button>.</button>" * 36 + '<input type="submit" value="Продолжить">')
+        original = json.loads(self.run_step({"action": "read"}))
+        self.assertTrue(original["truncated"])
+        matches = json.loads(self.run_step({"action": "find", "text": "Продолжить"}))
+        self.assertEqual(matches["elements"], [{"kind": "button", "label": "Продолжить", "id": 1}])
+
+    def test_link_changed_while_waiting_does_not_open_a_tab(self):
+        snapshot = json.loads(self.run_step({"action": "read"}))
+        link = next(el for el in snapshot["elements"] if el["kind"] == "link")
+        self.gate.report = lambda *_: None
+        future = self.pool.submit(self.browser.run, {"action": "open_link", "element": link["id"]})
+        self.wait(lambda: self.gate.pending is not None)
+        self.js("document.querySelector('a').href='/another'")
+        self.gate.respond("allow", self.gate.ticket)
+        self.wait(future.done)
+        self.assertIn("пропущено", future.result())
+        self.assertEqual(self.pane.tabs.count(), 1)

@@ -94,6 +94,9 @@ class BrowserSession:
         self.gate = gate
         self.call = call
         self.allowed = set()
+        self.known_tabs = set()
+        self.vision = False
+        self.image = None
         self.targets = {}
         self.source = None
 
@@ -107,6 +110,8 @@ class BrowserSession:
     def finish_turn(self):
         self._clear_targets()
         self.allowed.clear()
+        self.known_tabs.clear()
+        self.image = None
 
     def _progress(self, message):
         self.gate.check()
@@ -125,32 +130,92 @@ class BrowserSession:
                 raise BrowserUnavailable("Страница ещё загружается. Дождитесь загрузки и повторите вопрос.")
             time.sleep(0.1)
 
+    def _permission(self, site):
+        data = ("текст, элементы и снимки видимой области вкладки"
+                if self.vision else "текст и элементы страницы")
+        return f"Передавать модели {data} на {site} до конца ответа?"
+
     def _grant(self, page):
         self.gate.check()
         site = origin(page[2])
         if not site:
             raise _Takeover
         if site not in self.allowed:
-            self.gate.wait(f"Разрешить JARVIS читать видимый текст и считать ссылки на {site} до конца этого ответа?")
+            self.gate.wait(self._permission(site))
             if self._page() != page:
                 raise _Takeover
             self.allowed.add(site)
         return site
 
-    def _read(self, page):
+    def _read(self, page, query=""):
         self._clear_targets()
+        if page[2] in ("", "about:blank"):
+            self.known_tabs.add(page[0])
+            return json.dumps({"tab_id": page[0], "text": "Пустая вкладка. Вызови open или list_tabs."},
+                              ensure_ascii=False)
         site = self._grant(page)
         self._progress(f"Читаю страницу · {site}")
-        data = self.call("read", page)
+        data = self.call("read", page, query, self.vision)
         self.gate.check()
         if not data or data.get("login") or self._page() != page:
             raise _Takeover
         self.source = page
+        self.known_tabs.add(page[0])
+        image = data.pop("image", None)
         for item in data["elements"]:
+            item.pop("pos", None)
             self.targets[str(item["id"])] = {k: v for k, v in item.items() if k != "id"}
-            # Адрес нужен только для проверки перед кликом, модель его не получает.
-            item.pop("href", None)
-        return json.dumps({"site": site, **data}, ensure_ascii=False)
+            # Для перехода используем настоящий адрес, не раскрывая параметры модели.
+            site_link = origin(item.pop("href", None))
+            if site_link and site_link != site:
+                item["destination"] = site_link
+            if not item["new_tab"]:
+                del item["new_tab"]
+        if query:
+            data["filter"] = query
+        result = json.dumps({"tab_id": page[0], "site": site, **data}, ensure_ascii=False)
+        if self.vision:
+            self.image = image
+        return result
+
+    def _tabs(self, action, args):
+        if action == "list_tabs":
+            self.gate.wait("Показать модели названия и сайты открытых вкладок JARVIS?")
+            self._progress("Смотрю список вкладок")
+            tabs = []
+            for page, title, active in self.call("list_tabs"):
+                site = origin(page[2])
+                self.known_tabs.add(page[0])
+                tabs.append({"tab_id": page[0], "site": site, "active": active,
+                             "title": title[:90] if site and "://" not in title else ""})
+            return json.dumps({"tabs": tabs}, ensure_ascii=False)
+        tab_id = args.get("tab_id")
+        if isinstance(tab_id, str) and re.fullmatch(r"[0-9]{1,9}", tab_id):
+            tab_id = int(tab_id)
+        if type(tab_id) is not int or tab_id not in self.known_tabs:
+            return "Укажи известный tab_id. Для списка вкладок вызови list_tabs."
+        if action == "close_tab":
+            tabs = self.call("list_tabs")
+            if len(tabs) <= 1:
+                return "Это последняя вкладка. Оставляю её открытой."
+            for page, title, _ in tabs:
+                if page[0] == tab_id:
+                    self.gate.wait(f"Закрыть вкладку №{tab_id} {origin(page[2])}?\n{title[:90]}\n"
+                                   "Несохранённые данные могут быть потеряны.")
+                    self._progress(f"Закрываю вкладку №{tab_id}")
+                    if self.call("close_tab", page):
+                        self.known_tabs.discard(tab_id)
+                        self._clear_targets()
+                        return f"Вкладка №{tab_id} закрыта. Вызови read для активной вкладки."
+                    break
+        else:
+            self._progress(f"Переключаюсь на вкладку №{tab_id}")
+            if self.call("switch_tab", tab_id):
+                self._clear_targets()
+                page = self._page()
+                if page[0] == tab_id:
+                    return self._read(page)
+        return "Вкладка закрыта или изменилась. Вызови list_tabs."
 
     def _interact(self, page, action, args):
         key = str(args.get("element", ""))
@@ -167,17 +232,30 @@ class BrowserSession:
             detail = f"Ввести в поле «{name}»\n{text}"
         elif action == "enter":
             detail = f"Нажать Enter в поле «{name}»? Это может отправить форму."
+        elif action == "hover":
+            detail = f"Навести указатель на «{name}»?"
         else:
+            if action == "open_link" and info["kind"] != "link":
+                return "Для open_link нужна ссылка (link). Для кнопки используй click."
             if info.get("href") and not origin(info["href"]):
                 return "Этот переход недоступен. Предложи ручное управление."
-            detail = f"Нажать «{name}»?"
+            detail = (f"Открыть «{name}» в новой вкладке?" if action == "open_link"
+                      else f"Нажать «{name}»?")
             if info.get("href"):
                 detail += "\n" + info["href"]
         self.gate.wait(f"{origin(page[2])}\n{detail}")
-        activity = {"fill": "Заполняю поле", "enter": "Нажимаю Enter", "click": "Нажимаю элемент"}[action]
+        activity = {"fill": "Заполняю поле", "enter": "Нажимаю Enter", "click": "Нажимаю элемент",
+                    "hover": "Навожу указатель", "open_link": "Открываю ссылку в новой вкладке"}[action]
         self._progress(f"{activity} №{key} · {origin(page[2])}")
+        skipped = "Элемент изменился или перекрыт. Действие пропущено. Вызови read."
+        if action == "click":
+            if not self.call("act", page, "hover", key, info, None):
+                return skipped
+            # Наведение может раскрыть меню или заменить кнопку. Сверяем цель заново.
+            time.sleep(0.1)
+            self.gate.check()
         if not self.call("act", page, action, key, info, text if action == "fill" else None):
-            return "Элемент изменился. Действие пропущено. Снова прочитай страницу."
+            return skipped
         return None
 
     def _step(self, args):
@@ -187,11 +265,15 @@ class BrowserSession:
             site = origin(url)
             if not site:
                 return "Нужен полный HTTPS-адрес общедоступного сайта без данных входа."
-            self.gate.wait(f"Открыть адрес и разрешить чтение этого сайта на время ответа?\n{url}")
+            self.gate.wait(f"Открыть адрес? {self._permission(site)}\n{url}")
             self._progress(f"Открываю {site}")
             self.call("open", url)
             self.allowed.add(site)
-        elif action in ("read", "click", "fill", "enter", "scroll_down", "scroll_up", "back", "handoff"):
+        elif action in ("list_tabs", "switch_tab", "close_tab"):
+            self.call("show")
+            return self._tabs(action, args)
+        elif action in ("read", "find", "click", "hover", "open_link", "fill", "enter",
+                        "scroll_down", "scroll_up", "back", "handoff"):
             if action == "handoff":
                 raise _Takeover
             self.call("show")
@@ -199,7 +281,16 @@ class BrowserSession:
             if action == "read":
                 return self._read(page)
             site = self._grant(page)
-            if action in ("click", "fill", "enter"):
+            if action == "find":
+                query = args.get("text")
+                if not isinstance(query, str) or not query.strip() or len(query) > 90:
+                    return "Укажи часть подписи кнопки, ссылки или поля в text."
+                self._progress("Ищу элемент на странице")
+                if not self.call("find", page, query.strip()):
+                    return "Совпадений нет или страница изменилась. Вызови read."
+                time.sleep(0.2)
+                return self._read(page, query.strip())
+            if action in ("click", "hover", "open_link", "fill", "enter"):
                 error = self._interact(page, action, args)
                 if error:
                     return error
@@ -214,11 +305,20 @@ class BrowserSession:
                     return "Вкладка изменилась. Снова прочитай страницу."
         else:
             return "Неизвестное действие браузера."
-        # Даём обработчикам сайта начать переход, загрузку ждём в _page.
-        time.sleep(0.25)
+        # После клика ждём перехода, новой вкладки или обновления содержимого
+        # без смены URL. Не отправляем форму повторно, даже если страница молчит.
+        if action in ("click", "enter"):
+            deadline = time.monotonic() + 1.4
+            while time.monotonic() < deadline:
+                time.sleep(0.1)
+                if self._page() != page or self.call("settled", page):
+                    break
+        else:
+            time.sleep(0.25)
         return self._read(self._page())
 
     def run(self, args):
+        self.image = None
         try:
             try:
                 self.gate.check()

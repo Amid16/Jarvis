@@ -49,6 +49,7 @@ class Theme:
         self.set_light(light)
 
     def set_light(self, light):
+        self.light = light
         self.colors = {name: pair[int(light)] for name, pair in COLORS.items()}
 
     def style(self, template):

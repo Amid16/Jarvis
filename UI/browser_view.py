@@ -1,12 +1,14 @@
 """Боковая панель Chromium. Все операции WebEngine выполняются в потоке GUI."""
 
-from concurrent.futures import Future, InvalidStateError, TimeoutError
+from concurrent.futures import Future, TimeoutError
 from urllib.parse import quote_plus
 
-from PyQt6.QtCore import QRectF, QSize, Qt, QUrl, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QColor, QPainterPath, QRegion, QShortcut
+from PyQt6.QtCore import (
+    QBuffer, QEvent, QIODevice, QPointF, QRectF, QSize, Qt, QUrl, pyqtSignal, pyqtSlot,
+)
+from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QRegion, QShortcut
 from PyQt6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QProgressBar, QPushButton,
+    QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QProgressBar, QPushButton,
     QSizePolicy, QStackedWidget, QTabBar, QVBoxLayout, QWidget,
 )
 
@@ -384,6 +386,79 @@ class BrowserPane(QFrame):
             view = self.new_tab()
         view.setUrl(url)
 
+    def _tabs(self, operation, args):
+        views = [self.stack.widget(i) for i in range(self.stack.count())]
+        if operation == "list_tabs":
+            return [(v.identity(), v.title(), v is self.active()) for v in views]
+        for index, tab in enumerate(views):
+            if operation == "switch_tab" and tab.number == args[0]:
+                self.tabs.setCurrentIndex(index)
+                return True
+            if operation == "close_tab" and tab.identity() == args[0] and len(views) > 1:
+                self.close_tab(index)
+                return True
+        return False
+
+    @staticmethod
+    def _capture(view, elements):
+        """Копия только активной вкладки. Метки рисуем на копии, без правок сайта."""
+        frame = view.grab().toImage()
+        if frame.isNull():
+            return None
+        frame.setDevicePixelRatio(1)
+        if frame.width() > 1120 or frame.height() > 900:
+            frame = frame.scaled(1120, 900, Qt.AspectRatioMode.KeepAspectRatio,
+                                 Qt.TransformationMode.SmoothTransformation)
+        scale = view.zoomFactor() * frame.width() / view.width()
+        painter = QPainter(frame)
+        try:
+            font = painter.font()
+            font.setPixelSize(13)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(QColor("white"))
+            for item in elements:
+                x, y = item["pos"]
+                rect = QRectF(max(0, min(frame.width()-23, x*scale-12)),
+                              max(0, min(frame.height()-18, y*scale-24)), 23, 18)
+                painter.fillRect(rect, QColor("#164ace"))
+                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, str(item["id"]))
+        finally:
+            painter.end()
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        if frame.save(buffer, "JPEG", 86):
+            return bytes(buffer.data().toBase64()).decode("ascii")
+        return None
+
+    def _input(self, view, params, result):
+        action, _, info, _ = params
+        if action == "open_link":
+            self.open_url(QUrl(info["href"]))
+            return True
+        if action == "fill":
+            return True
+        # События идут только поверхности WebEngine. Системный курсор и
+        # клавиатура пользователя остаются на месте.
+        target = view.focusProxy()
+        if not target or not target.isVisible():
+            return False
+        none = Qt.KeyboardModifier.NoModifier
+        if action == "enter":
+            for event in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+                QApplication.sendEvent(target, QKeyEvent(event, Qt.Key.Key_Return, none, "\r"))
+            return True
+        x, y = result
+        pos = QPointF(x, y) * view.zoomFactor()
+        if not target.rect().contains(pos.toPoint()):
+            return False
+        left, empty = Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+        events = ([(QEvent.Type.MouseMove, empty, empty)] if action == "hover" else
+                  [(QEvent.Type.MouseButtonPress, left, left), (QEvent.Type.MouseButtonRelease, left, empty)])
+        for event, button, buttons in events:
+            QApplication.sendEvent(target, QMouseEvent(event, pos, target.mapToGlobal(pos), button, buttons, none))
+        return True
+
     def call(self, operation, *args):
         """Вызывается только в рабочем потоке. GUI не ждёт ответа модели."""
         future = Future()
@@ -416,6 +491,9 @@ class BrowserPane(QFrame):
             if operation == "current":
                 future.set_result((view.identity(), view.page().isLoading()))
                 return
+            if operation in ("list_tabs", "switch_tab", "close_tab"):
+                future.set_result(self._tabs(operation, args))
+                return
             expected, *params = args
             if view.identity() != expected or view.page().isLoading():
                 future.set_result(False)
@@ -428,17 +506,29 @@ class BrowserPane(QFrame):
                 return
             script = page_script(operation, expected[2], params)
             world = QWebEngineScript.ScriptWorldId.ApplicationWorld.value
-            view.page().runJavaScript(script, world, lambda result: self.complete(future, result))
+
+            def complete(result):
+                if future.done():
+                    return
+                try:
+                    self.gate.check()
+                    if (self.closing or self.isHidden() or self.active() is not view
+                            or view.identity() != expected or view.page().isLoading()):
+                        result = False
+                    elif result and operation == "act":
+                        result = self._input(view, params, result)
+                    elif result and operation == "read" and result.pop("capture", False) and view.isVisible():
+                        result["image"] = self._capture(view, result["elements"])
+                    if not future.done():
+                        future.set_result(result)
+                except Exception as error:
+                    if not future.done():
+                        future.set_exception(error)
+
+            view.page().runJavaScript(script, world, complete)
         except Exception as error:
             if not future.done():
                 future.set_exception(error)
-
-    @staticmethod
-    def complete(future, result):
-        try:
-            future.set_result(result)
-        except InvalidStateError:
-            pass  # Вкладка ответила уже после таймаута.
 
     def _page_destroyed(self):
         self.page_count -= 1
