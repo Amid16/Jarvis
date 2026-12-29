@@ -13,9 +13,9 @@ from ai.ollama import OllamaProvider
 from ai.stream import OllamaStream
 from config import USER_NAME, WORKSPACE_DIR
 from core.events import bus
-from core.jarvis import Jarvis
+from core.jarvis import Jarvis, Reply
 from memory.chat_history import ChatHistory
-from tools.browser import BrowserGate, BrowserSession, BrowserUnavailable
+from tools.browser import BrowserGate, BrowserWorker, BrowserUnavailable
 from UI.ui import ChatView
 
 
@@ -50,7 +50,7 @@ class JarvisWorker(QObject):
         self.stream = OllamaStream(self.delta_ready.emit)
         self.voice_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="silero")
         self.gate = BrowserGate(self.browser_event.emit)
-        self.browser = BrowserSession(self.gate)
+        self.browser = BrowserWorker(self.gate)
 
     @pyqtSlot()
     def start(self):
@@ -82,12 +82,17 @@ class JarvisWorker(QObject):
 
     @pyqtSlot(str, bool)
     def send(self, text, read_tab):
-        self.jarvis.provider.read_tab = read_tab
         try:
-            reply = self.jarvis.handle_message(text)
-        finally:
-            self.jarvis.provider.read_tab = False
-            self.browser.finish_turn()
+            self.jarvis.provider.read_tab = read_tab
+            try:
+                reply = self.jarvis.handle_message(text)
+            finally:
+                self.jarvis.provider.read_tab = False
+                self.browser.finish_turn()
+        except Exception as error:
+            # Исключение из слота PyQt может завершить всё приложение.
+            reply = Reply(f"Не удалось завершить запрос ({type(error).__name__}). "
+                          "Проверьте результат перед повторной отправкой.", kind="error")
         self.reply_ready.emit(self.jarvis.chat_id, reply)
 
     @pyqtSlot()

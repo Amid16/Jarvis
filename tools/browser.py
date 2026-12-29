@@ -317,3 +317,35 @@ class BrowserSession:
             # Исключения Playwright могут содержать URL, содержимое и аргументы форм.
             self._clear_targets()
             return "Браузер не подтвердил действие. Проверь страницу через read, не повторяй отправку."
+
+
+class BrowserWorker:
+    """Сеанс Playwright живёт в одном Python-потоке между вызовами из Qt."""
+
+    def __init__(self, gate):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.gate = gate
+        self._session = BrowserSession(gate)
+        # Между слотами QThread может теряться состояние asyncio и greenlet.
+        # В этом потоке выполняются все операции вплоть до освобождения дескрипторов.
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jarvis-chrome")
+        self._used = False
+
+    def open_manual(self):
+        self._pool.submit(self._session.open_manual).result()
+
+    def run(self, args):
+        self._used = True
+        return self._pool.submit(self._session.run, args).result()
+
+    def finish_turn(self):
+        if self._used:
+            self._pool.submit(self._session.finish_turn).result()
+            self._used = False
+
+    def close(self):
+        try:
+            self._pool.submit(self._session.close).result()
+        finally:
+            self._pool.shutdown(wait=True)

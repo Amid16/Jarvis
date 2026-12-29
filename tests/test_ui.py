@@ -1,6 +1,7 @@
 """Проверки окна без реальных запросов к Ollama, микрофона и базы пользователя."""
 
 import os
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -14,6 +15,7 @@ from PyQt6.QtWidgets import QApplication, QDialog, QPushButton, QTextBrowser
 
 from UI.ui import ChatView, Message
 from ui import MainWindow
+from ai.ollama import OllamaProvider
 
 
 class ChatTest(unittest.TestCase):
@@ -27,6 +29,7 @@ class ChatTest(unittest.TestCase):
         self.enterContext(patch("memory.database.DATABASE_PATH", ":memory:"))
         self.embed = self.enterContext(patch("memory.embeddings.EmbeddingProvider.embed", return_value=[1.0]))
         self.extract = self.enterContext(patch("memory.decision.MemoryDecision.extract_facts", return_value=[]))
+        self.original_chat = OllamaProvider.chat
         self.chat = self.enterContext(patch("ai.ollama.OllamaProvider.chat", return_value="**Ответ**"))
         self.addCleanup(self.close_window)
         self.start_window()
@@ -37,8 +40,8 @@ class ChatTest(unittest.TestCase):
         self.window.show()
         self.wait_for(lambda: self.window.initialized)
 
-    def wait_for(self, condition):
-        for _ in range(200):
+    def wait_for(self, condition, attempts=200):
+        for _ in range(attempts):
             QTest.qWait(10)
             if condition():
                 return
@@ -107,6 +110,56 @@ class ChatTest(unittest.TestCase):
         self.wait_for(lambda: message.anchorAt(message.cursorRect(cursor).center()) == link)
         QTest.mouseClick(message.viewport(), Qt.MouseButton.LeftButton, pos=message.cursorRect(cursor).center())
         open_url.assert_called_once_with(QUrl(link))
+
+    def test_real_browser_survives_separate_qt_slots(self):
+        try:
+            from playwright.sync_api import BrowserType
+        except ImportError:
+            self.skipTest("Нужен Playwright")
+        executable = shutil.which("chromium")
+        if not executable:
+            self.skipTest("Нужен Chromium в PATH")
+        launch = BrowserType.launch_persistent_context
+        launches = []
+
+        def local_site(engine, folder, **kwargs):
+            launches.append(folder)
+            context = launch(engine, folder, headless=True, executable_path=executable)
+            context.route("**/*", lambda route: route.fulfill(
+                content_type="text/html", body="<h1>Library</h1>"))
+            context.pages[0].goto("https://library.test/")
+            return context
+
+        provider = self.window.worker.jarvis.provider
+        self.chat.side_effect = lambda *args, **kwargs: self.original_chat(provider, *args, **kwargs)
+        folder = self.enterContext(TemporaryDirectory())
+        panel = self.view.browser_panel
+        with patch("tools.browser.profile_path", return_value=Path(folder)), \
+                patch.object(BrowserType, "launch_persistent_context", local_site), \
+                patch.object(provider, "_request", return_value={"message": {"content": "Ответ"}}) as request:
+            self.view.browser.click()
+            self.wait_for(self.view.line.isEnabled, 1500)
+            self.assertTrue(self.view.read_tab.isChecked())
+            for question in ("Что открыто?", "Что здесь написано?"):
+                self.view.line.setPlainText(question)
+                self.view.send.click()
+                self.wait_for(panel.allow.isVisible, 800)
+                self.assertIn("https://library.test", panel.question.toPlainText())
+                panel.allow.click()
+                self.wait_for(self.view.line.isEnabled, 800)
+                self.assertIn("Library", request.call_args.args[0][-1]["content"])
+            self.assertEqual(request.call_count, 2)
+            self.assertEqual(len(launches), 1)
+        self.close_window()
+
+    def test_worker_failure_does_not_close_chat(self):
+        with patch.object(self.window.worker.browser, "finish_turn", side_effect=RuntimeError("private")):
+            self.send("Тест")
+        message = self.view.findChild(Message, "error").toPlainText()
+        self.assertIn("RuntimeError", message)
+        self.assertNotIn("private", message)
+        self.send("Продолжим")
+        self.assertTrue(self.window.isVisible())
 
     def test_browser_button_attaches_tab_until_disabled_or_chat_switch(self):
         worker = self.window.worker
