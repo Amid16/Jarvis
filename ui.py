@@ -15,7 +15,7 @@ from config import USER_NAME, WORKSPACE_DIR
 from core.events import bus
 from core.jarvis import Jarvis, Reply
 from memory.chat_history import ChatHistory
-from tools.browser import BrowserGate, BrowserWorker, BrowserUnavailable
+from tools.browser import BrowserGate, BrowserSession, BrowserUnavailable, origin
 from UI.ui import ChatView
 
 
@@ -44,13 +44,13 @@ class JarvisWorker(QObject):
     browser_event = pyqtSignal(str, str, int)
     browser_ready = pyqtSignal(str)
 
-    def __init__(self):
+    def __init__(self, browser_call):
         super().__init__()
         self.jarvis = None
         self.stream = OllamaStream(self.delta_ready.emit)
         self.voice_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="silero")
         self.gate = BrowserGate(self.browser_event.emit)
-        self.browser = BrowserWorker(self.gate)
+        self.browser = BrowserSession(self.gate, browser_call)
 
     @pyqtSlot()
     def start(self):
@@ -102,7 +102,7 @@ class JarvisWorker(QObject):
         except BrowserUnavailable as error:
             self.browser_ready.emit(str(error))
         except Exception:
-            self.browser_ready.emit("Не удалось показать окно браузера. Откройте его заново.")
+            self.browser_ready.emit("Не удалось открыть панель браузера. Проверьте установку PyQt6-WebEngine.")
         else:
             self.browser_ready.emit("")
 
@@ -147,7 +147,7 @@ class JarvisWorker(QObject):
     def stop(self):
         try:
             self.voice_pool.shutdown(wait=True, cancel_futures=True)
-            self.browser.close()
+            self.browser.finish_turn()
             if self.jarvis is not None:
                 self.jarvis.shutdown()
         finally:
@@ -186,7 +186,10 @@ class MainWindow(QMainWindow):
         self.view.show_history([], 0)
 
         self.thread = QThread(self)
-        self.worker = JarvisWorker()
+        self.worker = JarvisWorker(self.view.web.call)
+        self.view.web.gate = self.worker.gate
+        self.view.web.dismiss.connect(self.hide_browser)
+        self.view.source_requested.connect(self.open_source)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.start)
         self.send_requested.connect(self.worker.send)
@@ -230,7 +233,7 @@ class MainWindow(QMainWindow):
         self.view.mic.clicked.connect(self.dictate)
         self.view.browser.clicked.connect(self.open_browser)
         # При ожидании человека цикл событий рабочего потока занят.
-        # Ответ пробуждает Condition напрямую, не обращаясь к Playwright из GUI.
+        # Ответ пробуждает Condition напрямую, без очереди рабочего потока.
         self.view.browser_panel.response.connect(self.browser_response)
         self.thread.start()
 
@@ -292,7 +295,7 @@ class MainWindow(QMainWindow):
         self.view.set_status("Думаю…")
         self.view.set_generating(True)
         self.view.append_message("user", text)
-        self.send_requested.emit(text, self.view.read_tab.isChecked())
+        self.send_requested.emit(text, self.view.web.isVisible() and self.view.read_tab.isChecked())
 
     def browser_response(self, decision, ticket):
         if decision == "stop":
@@ -348,7 +351,31 @@ class MainWindow(QMainWindow):
             if error:
                 self.view.warn(error)
 
+    def open_source(self, url):
+        if self.closing:
+            return
+        if url.scheme() == "http":
+            url.setScheme("https")
+        if not origin(bytes(url.toEncoded()).decode()):
+            self.view.warn("В браузере доступны только публичные HTTPS-адреса.")
+            return
+        try:
+            self.view.web.open_url(url)
+        except (BrowserUnavailable, OSError) as error:
+            self.view.warn(str(error))
+
+    def hide_browser(self):
+        if self.closing:
+            return
+        if self.view.browser_panel.running or (self.view.stop_response.isVisible() and self.view.read_tab.isChecked()):
+            self.cancel_response()
+        self.view.hide_browser()
+        self.view.browser_panel.reset()
+
     def open_browser(self):
+        if not self.view.web.isHidden():
+            self.hide_browser()
+            return
         self.view.set_busy(True)
         self.view.set_status("Открываю браузер…")
         self.browser_requested.emit()
@@ -356,13 +383,12 @@ class MainWindow(QMainWindow):
     def on_browser_ready(self, error):
         if not self.closing:
             self.on_ready()
-            self.view.read_tab.setChecked(not error)
-            if not error:
-                self.view.read_tab.show()
-            self.view.browser_panel.update_step("idle", error or
-                "Откройте нужную вкладку в Chrome и задайте вопрос. Перед каждым ответом "
-                "JARVIS запросит доступ к странице. Для обычного чата снимите «Читать вкладку». "
-                "Пароли и коды вводите только на сайте.")
+            self.view.read_tab.setChecked(not error and self.view.web.isVisible())
+            if error:
+                self.view.browser_panel.update_step("idle", error)
+            else:
+                self.view.browser_panel.reset()
+                self.view.web.focus_address()
 
     def on_browser_event(self, kind, text, ticket):
         if self.closing or self.worker.gate.cancelled:
@@ -443,6 +469,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         # Дожидаемся штатного shutdown, не блокируя цикл событий окна.
         if not self.thread.isRunning():
+            self.view.web.shutdown()
             event.accept()
             return
         event.ignore()
@@ -451,6 +478,7 @@ class MainWindow(QMainWindow):
             self.stop_speech()
             self.worker.stream.cancel()
             self.worker.gate.respond("stop")
+            self.view.web.shutdown()
             self.view.setEnabled(False)
             self.view.set_status("Завершаю работу…")
             self.stop_requested.emit()

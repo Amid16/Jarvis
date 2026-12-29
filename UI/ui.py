@@ -3,15 +3,16 @@
 from functools import lru_cache
 from math import ceil
 
-from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
-    QDesktopServices, QIcon, QPainter, QPixmap, QShortcut, QTextBlockFormat, QTextCursor, QTextDocument,
+    QIcon, QPainter, QPixmap, QShortcut, QTextBlockFormat, QTextCursor, QTextDocument,
     QTextOption,
 )
 from PyQt6.QtSvg import QSvgRenderer
 from UI.browser_panel import BrowserPanel
+from UI.browser_view import BrowserPane
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QApplication, QSplitter, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
     QTextBrowser, QTextEdit, QVBoxLayout, QWidget,
 )
@@ -19,6 +20,12 @@ from PyQt6.QtWidgets import (
 
 # Векторные значки не зависят от шрифтов и текущей рабочей папки.
 PATHS = {
+    "panelRight": "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM15 4v16",
+    "back": "M20 12H4M11 5l-7 7 7 7",
+    "forward": "M4 12h16M13 5l7 7-7 7",
+    "minus": "M5 12h14",
+    "close": "M6 6l12 12M18 6L6 18",
+    "reload": "M20 11a8 8 0 1 0-1.6 6M20 5v6h-6",
     "panel": "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM9 4v16",
     "new": "M12 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-6"
            "M16.5 4.5l3 3M9 12l9-9a2.12 2.12 0 0 1 3 3l-9 9-4 1Z",
@@ -77,6 +84,8 @@ SUGGESTIONS = (
 STYLE = """
 QWidget { color: #ececec; font-size: 14px; background: transparent; border: 0; }
 QWidget#chat, QDialog { background: #212121; }
+QSplitter::handle { background: #333; }
+QSplitter::handle:hover { background: #599480; }
 QFrame#sidebar { background: #171717; }
 QLabel#brand { font-weight: 600; font-size: 19px; }
 QLabel#status, QLabel#note { color: #aaa; font-size: 13px; }
@@ -177,6 +186,8 @@ class PromptEdit(QTextEdit):
 class Message(QTextBrowser):
     """Текст выделяется мышью. Прокрутка общая для всей переписки."""
 
+    source_requested = pyqtSignal(object)
+
     def __init__(self, parent, role, text):
         super().__init__(parent)
         self.setObjectName(role)
@@ -206,10 +217,9 @@ class Message(QTextBrowser):
         cursor.movePosition(QTextCursor.MoveOperation.End)
         cursor.insertText(text)
 
-    @staticmethod
-    def _open_source(url):
+    def _open_source(self, url):
         if url.isValid() and url.scheme() in ("https", "http") and url.host() and not url.userInfo():
-            QDesktopServices.openUrl(url)
+            self.source_requested.emit(url)
 
     def _format_blocks(self):
         # По умолчанию Qt не переносит строки в блоках кода. Одна длинная
@@ -270,6 +280,7 @@ class Answer(QWidget):
         elif kind == "content":
             if self.body is None:
                 self.body = Message(self, "assistant", "")
+                self.body.source_requested.connect(self.view.source_requested.emit)
                 self.column.addWidget(self.body)
             self.body.show()
             self.body.add_delta(text)
@@ -283,6 +294,7 @@ class Answer(QWidget):
             return
         if self.body is None:
             self.body = Message(self, role, text)
+            self.body.source_requested.connect(self.view.source_requested.emit)
             self.column.addWidget(self.body)
         else:
             self.body.render_text(text)
@@ -311,6 +323,7 @@ class ChatView(QWidget):
     HISTORY_PAGE_SIZE = 60
 
     speech_requested = pyqtSignal(object, str)
+    source_requested = pyqtSignal(object)
 
     def __init__(self, user_name):
         super().__init__()
@@ -330,8 +343,19 @@ class ChatView(QWidget):
         self.sidebar.setFixedWidth(252)
         self._build_sidebar(user_name)
         window.addWidget(self.sidebar)
-        main = layout()
-        window.addLayout(main, 1)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setHandleWidth(5)
+        self.splitter.setChildrenCollapsible(False)
+        window.addWidget(self.splitter, 1)
+        self.chat_column = QWidget()
+        self.chat_column.setMinimumWidth(345)
+        self.splitter.addWidget(self.chat_column)
+        main = layout(self.chat_column)
+        self.web = BrowserPane(icon)
+        self.splitter.addWidget(self.web)
+        self.web.reveal.connect(self.reveal_browser)
+        self.read_tab = self.web.read_tab
+        self._browser_sizes = None
         self._build_header(main)
         self._build_messages(main)
 
@@ -349,10 +373,11 @@ class ChatView(QWidget):
         main.addLayout(prompt_row)
         self.home_bottom = QWidget()
         main.addWidget(self.home_bottom, 11)
-        footnote = label("JARVIS может ошибаться. Проверяйте важную информацию.", "footnote")
-        footnote.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        footnote.setFixedHeight(39)
-        main.addWidget(footnote)
+        self.footnote = label("JARVIS может ошибаться. Проверяйте важную информацию.", "footnote")
+        self.footnote.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.footnote.setWordWrap(True)
+        self.footnote.setFixedHeight(39)
+        main.addWidget(self.footnote)
 
         self.line.submitted.connect(self.send.click)
         self.line.textChanged.connect(self._update_controls)
@@ -360,6 +385,7 @@ class ChatView(QWidget):
         self.expand.clicked.connect(self.toggle_sidebar)
         QShortcut("Ctrl+N", self, activated=self.new_chat.click)
         QShortcut("Ctrl+K", self, activated=self.focus_search)
+        self.chat_column.installEventFilter(self)
         self.set_empty(True)
         self._update_controls()
 
@@ -421,20 +447,17 @@ class ChatView(QWidget):
         header = layout(row=True, gap=11, margins=(22, 12, 24, 12))
         self.expand = button("panel", "Показать панель")
         header.addWidget(self.expand)
-        brand = label("JARVIS", "brand")
-        brand.setFixedHeight(36)
-        header.addWidget(brand)
-        self.browser = button("globe", "Открыть Chrome и включить чтение вкладки", " Браузер", "tools", 17)
+        self.brand = label("JARVIS", "brand")
+        self.brand.setFixedHeight(36)
+        header.addWidget(self.brand)
+        self.browser = button("globe", "Показать или скрыть браузер справа", " Браузер", "tools", 17)
         header.addWidget(self.browser)
-        self.read_tab = QCheckBox("Читать вкладку")
-        self.read_tab.setToolTip("Запрашивать доступ к активной вкладке перед каждым ответом в этом чате")
-        self.read_tab.hide()
-        header.addWidget(self.read_tab)
         header.addStretch()
         self.dot = QLabel()
         self.dot.setFixedSize(7, 7)
         header.addWidget(self.dot)
         self.status = label("", "status")
+        self.status.setMinimumWidth(0)
         header.addWidget(self.status)
         main.addLayout(header)
         panel = layout(row=True, margins=(20, 0, 20, 0))
@@ -520,11 +543,30 @@ class ChatView(QWidget):
         self.line.insertPlainText(text)
         self.line.setFocus()
 
+    def reveal_browser(self):
+        if not self.web.isHidden():
+            return
+        self.web.show()
+        self._update_layout()
+        self.splitter.setSizes(self._browser_sizes or [480, 520])
+
+    def hide_browser(self):
+        if not self.web.isHidden():
+            self._browser_sizes = self.splitter.sizes()
+        self.read_tab.setChecked(False)
+        self.web.hide()
+        self._update_layout()
+        self.line.setFocus()
+
     def toggle_sidebar(self):
         self._collapsed = not self.sidebar.isHidden()
+        if not self.web.isHidden() and self.width() < 980 and not self._collapsed:
+            self.web.dismiss.emit()
         self._update_layout()
 
     def focus_search(self):
+        if not self.web.isHidden() and self.width() < 980:
+            self.web.dismiss.emit()
         self._collapsed = False
         self._update_layout()
         self.search.setFocus()
@@ -534,13 +576,32 @@ class ChatView(QWidget):
         super().resizeEvent(event)
         self._update_layout()
 
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Resize and obj is self.chat_column:
+            self._fit_chat()
+        return super().eventFilter(obj, event)
+
     def _update_layout(self):
-        collapsed = self.width() < 900 if self._collapsed is None else self._collapsed
+        browsing = not self.web.isHidden()
+        collapsed = self._collapsed
+        if collapsed is None:
+            collapsed = self.width() < (1320 if browsing else 900)
+        if browsing and self.width() < 980:
+            collapsed = True
         self.sidebar.setVisible(not collapsed)
         self.expand.setVisible(collapsed)
-        width = self.width() - (0 if collapsed else self.sidebar.width())
+        self._fit_chat()
+
+    def _fit_chat(self):
+        width = self.chat_column.width()
+        self.brand.setVisible(width >= 440)
+        self.browser.setText(" Браузер" if width >= 510 else "")
+        self.browser.setFixedWidth(126 if width >= 510 else 38)
+        self.tools.setText(" Инструменты" if width >= 410 else "")
+        self.tools.setFixedWidth(157 if width >= 410 else 38)
+        self.status.setMaximumWidth(max(140, width - (370 if width >= 510 else 200)))
         self.hints.setVisible(self._empty and self.show_hints.isChecked()
-                              and width >= self.hints.sizeHint().width() + 48)
+                              and width >= max(740, self.hints.sizeHint().width() + 48))
 
     def set_empty(self, empty):
         self._empty = empty

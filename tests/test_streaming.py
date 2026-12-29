@@ -82,7 +82,7 @@ class StreamTest(unittest.TestCase):
 class StreamWindowTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = QApplication.instance() or QApplication(["jarvis-tests"])
 
     def setUp(self):
         folder = Path(self.enterContext(TemporaryDirectory()))

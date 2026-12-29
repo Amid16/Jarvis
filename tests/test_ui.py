@@ -1,7 +1,6 @@
 """Проверки окна без реальных запросов к Ollama, микрофона и базы пользователя."""
 
 import os
-import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -14,6 +13,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QDialog, QPushButton, QTextBrowser
 
 from UI.ui import ChatView, Message
+from UI.browser_view import QWebEngineView
 from ui import MainWindow
 from ai.ollama import OllamaProvider
 
@@ -21,10 +21,13 @@ from ai.ollama import OllamaProvider
 class ChatTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = QApplication.instance() or QApplication(["jarvis-tests"])
 
     def setUp(self):
         folder = Path(self.enterContext(TemporaryDirectory()))
+        if QWebEngineView is not None:
+            from UI.browser_view import QWebEngineProfile
+            self.enterContext(patch("UI.browser_view.create_profile", QWebEngineProfile))
         self.enterContext(patch("memory.chat_history.HISTORY_PATH", folder / "chats.db"))
         self.enterContext(patch("memory.database.DATABASE_PATH", ":memory:"))
         self.embed = self.enterContext(patch("memory.embeddings.EmbeddingProvider.embed", return_value=[1.0]))
@@ -49,7 +52,7 @@ class ChatTest(unittest.TestCase):
 
     def close_window(self):
         self.window.close()
-        self.wait_for(lambda: not self.window.thread.isRunning())
+        self.wait_for(lambda: not self.window.thread.isRunning() and not self.window.isVisible())
 
     def send(self, text):
         self.view.line.setPlainText(text)
@@ -96,8 +99,8 @@ class ChatTest(unittest.TestCase):
         self.view.transcript.findChild(QPushButton).click()
         self.assertEqual(self.app.clipboard().text(), "**Ответ**")
 
-    @patch("UI.ui.QDesktopServices.openUrl")
-    def test_source_links_require_a_click_and_a_web_url(self, open_url):
+    def test_source_links_require_a_click_and_a_web_url(self):
+        open_url = self.enterContext(patch.object(self.view.web, "open_url"))
         link = "https://docs.python.org/3/"
         self.chat.return_value = f"[Документация]({link})"
         self.send("Найди документацию Python")
@@ -111,46 +114,91 @@ class ChatTest(unittest.TestCase):
         QTest.mouseClick(message.viewport(), Qt.MouseButton.LeftButton, pos=message.cursorRect(cursor).center())
         open_url.assert_called_once_with(QUrl(link))
 
+    @unittest.skipIf(QWebEngineView is None, "Нужен PyQt6-WebEngine")
     def test_real_browser_survives_separate_qt_slots(self):
-        try:
-            from playwright.sync_api import BrowserType
-        except ImportError:
-            self.skipTest("Нужен Playwright")
-        executable = shutil.which("chromium")
-        if not executable:
-            self.skipTest("Нужен Chromium в PATH")
-        launch = BrowserType.launch_persistent_context
-        launches = []
-
-        def local_site(engine, folder, **kwargs):
-            launches.append(folder)
-            context = launch(engine, folder, headless=True, executable_path=executable)
-            context.route("**/*", lambda route: route.fulfill(
-                content_type="text/html", body="<h1>Library</h1>"))
-            context.pages[0].goto("https://library.test/")
-            return context
-
+        from UI.browser_view import WebPage
         provider = self.window.worker.jarvis.provider
         self.chat.side_effect = lambda *args, **kwargs: self.original_chat(provider, *args, **kwargs)
-        folder = self.enterContext(TemporaryDirectory())
-        panel = self.view.browser_panel
-        with patch("tools.browser.profile_path", return_value=Path(folder)), \
-                patch.object(BrowserType, "launch_persistent_context", local_site), \
+        panel, web = self.view.browser_panel, self.view.web
+        with patch.object(WebPage, "acceptNavigationRequest", return_value=True), \
                 patch.object(provider, "_request", return_value={"message": {"content": "Ответ"}}) as request:
             self.view.browser.click()
             self.wait_for(self.view.line.isEnabled, 1500)
             self.assertTrue(self.view.read_tab.isChecked())
-            for question in ("Что открыто?", "Что здесь написано?"):
+            self.assertTrue(web.isVisible())
+            self.assertIs(web.active().window(), self.window)
+            self.assertTrue(self.view.chat_column.isVisible())
+            first = web.active()
+            for index, question in enumerate(("Что открыто?", "Что здесь написано?")):
+                if index:
+                    web.add.click()
+                done = []
+                web.active().loadFinished.connect(done.append)
+                web.active().setHtml(f"<h1>Library {index}</h1>", QUrl("https://library.test/"))
+                self.wait_for(lambda: done)
                 self.view.line.setPlainText(question)
                 self.view.send.click()
                 self.wait_for(panel.allow.isVisible, 800)
                 self.assertIn("https://library.test", panel.question.toPlainText())
                 panel.allow.click()
                 self.wait_for(self.view.line.isEnabled, 800)
-                self.assertIn("Library", request.call_args.args[0][-1]["content"])
+                self.assertIn(f"Library {index}", request.call_args.args[0][-1]["content"])
             self.assertEqual(request.call_count, 2)
-            self.assertEqual(len(launches), 1)
-        self.close_window()
+            web.tabs.setCurrentIndex(0)
+            self.assertIs(web.active(), first)
+            web.hide_button.click()
+            self.assertTrue(web.isHidden())
+            self.assertFalse(self.view.read_tab.isChecked())
+            self.view.browser.click()
+            self.wait_for(self.view.line.isEnabled)
+            self.assertIs(web.active(), first)
+            web.close_tab(0)
+            self.assertEqual(web.tabs.count(), 1)
+            web.close_tab(0)
+            self.assertTrue(web.isHidden())
+
+    @unittest.skipIf(QWebEngineView is None, "Нужен PyQt6-WebEngine")
+    def test_address_bar_and_splitter(self):
+        self.window.resize(1100, 680)
+        self.view.browser.click()
+        self.wait_for(self.view.line.isEnabled)
+        web = self.view.web
+        with patch.object(web.active(), "setUrl") as navigate:
+            web.address.setText("books.test/catalog")
+            QTest.keyClick(web.address, Qt.Key.Key_Return)
+            navigate.assert_called_once_with(QUrl("https://books.test/catalog"))
+        self.view.splitter.setSizes([430, 620])
+        self.assertGreater(web.width(), self.view.chat_column.width())
+        self.window.resize(670, 520)
+        self.wait_for(lambda: self.window.width() == 670)
+        self.assertTrue(self.view.sidebar.isHidden())
+        self.assertTrue(self.view.line.isVisible())
+        self.assertTrue(web.address.isVisible())
+        self.assertGreater(web.address.width(), 100)
+        self.chat.assert_not_called()
+
+    def test_missing_engine_keeps_chat_available(self):
+        with patch("UI.browser_view.QWebEngineView", None):
+            self.view.browser.click()
+            self.wait_for(self.view.line.isEnabled)
+            self.assertIn("PyQt6-WebEngine", self.view.browser_panel.step.text())
+            self.assertTrue(self.view.web.isHidden())
+            self.send("Привет")
+            self.assertTrue(self.view.line.isEnabled())
+
+    @unittest.skipIf(QWebEngineView is None, "Нужен PyQt6-WebEngine")
+    def test_hiding_browser_cancels_pending_permission(self):
+        self.view.browser.click()
+        self.wait_for(self.view.line.isEnabled)
+        self.chat.side_effect = lambda *a, **kw: self.window.worker.gate.wait("Разрешить?")
+        self.view.line.setPlainText("Что на странице?")
+        self.view.send.click()
+        self.wait_for(self.view.browser_panel.allow.isVisible)
+        self.view.web.hide_button.click()
+        self.wait_for(self.view.line.isEnabled)
+        self.assertTrue(self.window.worker.gate.cancelled)
+        self.assertFalse(self.view.web.isVisible())
+        self.assertFalse(self.view.read_tab.isChecked())
 
     def test_worker_failure_does_not_close_chat(self):
         with patch.object(self.window.worker.browser, "finish_turn", side_effect=RuntimeError("private")):
@@ -161,6 +209,7 @@ class ChatTest(unittest.TestCase):
         self.send("Продолжим")
         self.assertTrue(self.window.isVisible())
 
+    @unittest.skipIf(QWebEngineView is None, "Нужен PyQt6-WebEngine")
     def test_browser_button_attaches_tab_until_disabled_or_chat_switch(self):
         worker = self.window.worker
         states = []
@@ -170,9 +219,8 @@ class ChatTest(unittest.TestCase):
             return "Ответ"
 
         self.chat.side_effect = answer
-        with patch.object(worker.browser, "open_manual"):
-            self.view.browser.click()
-            self.wait_for(self.view.line.isEnabled)
+        self.view.browser.click()
+        self.wait_for(self.view.line.isEnabled)
         self.assertTrue(self.view.read_tab.isVisible())
         self.send("Сколько здесь ссылок?")
         self.send("Реши задачу по материалам")
@@ -184,15 +232,16 @@ class ChatTest(unittest.TestCase):
         self.wait_for(self.view.line.isEnabled)
         self.assertFalse(self.view.read_tab.isChecked())
 
+    @unittest.skipIf(QWebEngineView is None, "Нужен PyQt6-WebEngine")
     def test_browser_manual_start_and_handoff_do_not_block_ui(self):
         panel = self.view.browser_panel
         worker = self.window.worker
-        with patch.object(worker.browser, "open_manual") as show:
+        with patch.object(worker.browser, "open_manual", wraps=worker.browser.open_manual) as show:
             self.view.browser.click()
             self.wait_for(self.view.line.isEnabled)
             show.assert_called_once()
             self.chat.assert_not_called()
-        self.assertTrue(panel.isVisible())
+        self.assertTrue(self.view.web.isVisible())
         self.assertFalse(panel.allow.isVisible())
 
         def chat(*args, **kwargs):

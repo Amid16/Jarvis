@@ -1,4 +1,4 @@
-"""Панель управления отдельным окном сайта. Здесь никогда не вводят данные входа."""
+"""Панель управления встроенным браузером. Здесь никогда не вводят данные входа."""
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout
@@ -29,9 +29,9 @@ class BrowserPanel(QFrame):
         box.setContentsMargins(15, 10, 12, 12)
         box.setSpacing(6)
         row = QHBoxLayout()
-        title = QLabel("Браузер")
-        title.setObjectName("browserTitle")
-        row.addWidget(title)
+        self.title = QLabel("Браузер")
+        self.title.setObjectName("browserTitle")
+        row.addWidget(self.title)
         self.journal = self._button("Шаги", "journal")
         self.journal.setCheckable(True)
         row.addWidget(self.journal)
@@ -107,7 +107,13 @@ class BrowserPanel(QFrame):
             self.log.appendPlainText("Управление передано пользователю")
         self.journal.setVisible(bool(self.log.toPlainText()))
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.title.setVisible(self.width() >= 395)
+        self.take.setText("Взять управление" if self.width() >= 340 else "Вручную")
+
     def reset(self):
+        self.running = False
         self.log.clear()
         self.question.clear()
         self.journal.setChecked(False)

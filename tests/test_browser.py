@@ -1,17 +1,23 @@
 """Управление браузером без реальных аккаунтов, сети и Ollama."""
 
 import json
-import shutil
-import sys
+import os
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import unittest
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from ai.ollama import MAX_BROWSER_STEPS, OllamaProvider
 from config import OLLAMA_CHAT_MODEL
-from tools.browser import BrowserGate, BrowserSession, BrowserStopped, origin
+from tools.browser import BrowserGate, BrowserSession, BrowserStopped, origin, profile_path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtCore import QUrl
+from PyQt6.QtWidgets import QApplication
+from PyQt6.QtTest import QTest
+from UI.browser_view import BrowserPane, QWebEngineView, address_url
+from UI.ui import icon
 
 
 def step(action, **args):
@@ -21,17 +27,12 @@ def step(action, **args):
 
 
 class BrowserTest(unittest.TestCase):
-    def test_browser_always_opens_google_chrome_in_its_own_profile(self):
-        api = Mock()
-        launch = api.sync_playwright.return_value.start.return_value.chromium.launch_persistent_context
-        browser = BrowserSession(BrowserGate(Mock()))
-        with patch.dict(sys.modules, {"playwright.sync_api": api}):
-            browser._start()
-            self.addCleanup(browser.close)
-        launch.assert_called_once()
-        self.assertEqual(launch.call_args.kwargs["channel"], "chrome")
-        self.assertFalse(launch.call_args.kwargs["headless"])
-        self.assertEqual(Path(launch.call_args.args[0]).name, "ChromeProfile")
+    def test_profile_and_address_bar(self):
+        self.assertEqual(profile_path().name, "WebEngineProfile")
+        self.assertEqual(address_url("books.test/items").toString(), "https://books.test/items")
+        self.assertEqual(address_url("книги по физике").host(), "duckduckgo.com")
+        for text in ("javascript:alert(1)", "file:///tmp/secret", "http://books.test", "https://name:pass@books.test"):
+            self.assertTrue(address_url(text).isEmpty(), text)
 
     def test_only_public_https(self):
         for url in ("file:///test", "javascript:void(0)", "https://user:pass@example.org",
@@ -42,12 +43,12 @@ class BrowserTest(unittest.TestCase):
 
     def test_no_launch_without_permission_or_for_unsafe_address(self):
         gate = BrowserGate(lambda *_: gate.respond("stop"))
-        browser = BrowserSession(gate)
-        with patch.object(browser, "_start") as start:
-            self.assertIn("HTTPS", browser.run({"action": "open", "url": "file:///test"}))
-            with self.assertRaises(BrowserStopped):
-                browser.run({"action": "open", "url": "https://example.org"})
-            start.assert_not_called()
+        call = Mock()
+        browser = BrowserSession(gate, call)
+        self.assertIn("HTTPS", browser.run({"action": "open", "url": "file:///test"}))
+        with self.assertRaises(BrowserStopped):
+            browser.run({"action": "open", "url": "https://example.org"})
+        call.assert_not_called()
 
     def test_stop_wakes_handoff_and_stale_approval_does_not_resume(self):
         ready = threading.Event()
@@ -117,26 +118,34 @@ class BrowserTest(unittest.TestCase):
             agent.assert_not_called()
 
 
+@unittest.skipIf(QWebEngineView is None, "Нужен PyQt6-WebEngine")
 class ChromiumTest(unittest.TestCase):
-    """Настоящий Chromium с перехватом запросов к вымышленному сайту."""
+    """Настоящая вкладка Qt, временный профиль, локальный HTML без подключения к сети."""
 
     @classmethod
     def setUpClass(cls):
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            raise unittest.SkipTest("Playwright не установлен")
-        engine = sync_playwright().start()
-        cls.addClassCleanup(engine.stop)
-        executable = shutil.which("chromium") or engine.chromium.executable_path
-        if not Path(executable).is_file():
-            raise unittest.SkipTest("Тесты требуют python -m playwright install chromium")
-        folder = cls.enterClassContext(TemporaryDirectory())
-        cls.context = engine.chromium.launch_persistent_context(
-            folder, headless=True, executable_path=executable, no_viewport=True, accept_downloads=False
-        )
-        cls.addClassCleanup(cls.context.close)
-        cls.context.route("**/*", lambda route: route.fulfill(content_type="text/html", body="""
+        cls.app = QApplication.instance() or QApplication(["jarvis-tests"])
+
+    def setUp(self):
+        from UI.browser_view import WebPage, QWebEngineProfile
+
+        self.enterContext(patch("UI.browser_view.create_profile", QWebEngineProfile))
+        # setHtml использует data: только для тестовых документов.
+        accept = WebPage.acceptNavigationRequest
+        self.enterContext(patch.object(WebPage, "acceptNavigationRequest",
+            lambda page, url, kind, main: url.scheme() == "data" or accept(page, url, kind, main)))
+        self.events = []
+        self.gate = BrowserGate(self.report)
+        self.pane = BrowserPane(icon)
+        self.pane.gate = self.gate
+        self.pane.resize(750, 760)
+        self.pane.reveal.connect(self.pane.show)
+        self.pane.ensure()
+        self.page = self.pane.active()
+        self.browser = BrowserSession(self.gate, self.pane.call)
+        self.pool = self.enterContext(ThreadPoolExecutor(max_workers=1))
+        self.addCleanup(self.cleanup_pane)
+        self.load("""
             <meta charset="utf-8">
             <p>Каталог книг</p><input type="search" placeholder="Книга" value="скрытое значение">
             <button onclick="document.querySelector('main').innerText='Результат поиска'">Искать</button>
@@ -145,22 +154,74 @@ class ChromiumTest(unittest.TestCase):
             <div hidden>невидимая строка</div>
             <div contenteditable>текст редактора</div>
             <div style="height:1400px"></div><p>Конец страницы</p>
-        """))
+        """)
 
-    def setUp(self):
-        self.events = []
-        self.gate = BrowserGate(self.report)
-        self.browser = BrowserSession(self.gate)
-        self.browser.context = self.context
-        self.addCleanup(self.browser.finish_turn)
-        self.page = self.context.pages[0]
-        self.page.goto("https://books.test/")
-        self.page.bring_to_front()
+    def cleanup_pane(self):
+        self.gate.respond("stop")
+        self.pane.shutdown()
+        self.pane.close()
+        QTest.qWait(30)
+
+    def load(self, html, url="https://books.test/"):
+        finished = []
+        self.page.loadFinished.connect(finished.append)
+        self.page.setHtml(html, QUrl(url))
+        self.wait(lambda: finished)
+        self.assertTrue(finished[0])
+        QTest.qWait(50)
+
+    def wait(self, condition):
+        for _ in range(600):
+            QTest.qWait(10)
+            if condition():
+                return
+        self.fail("Нет ответа от встроенной вкладки")
+
+    def invoke(self, fn, *args):
+        future = self.pool.submit(fn, *args)
+        self.wait(future.done)
+        return future.result()
+
+    def run_step(self, args):
+        return self.invoke(self.browser.run, args)
+
+    def js(self, code):
+        results = []
+        self.page.page().runJavaScript(code, results.append)
+        self.wait(lambda: results)
+        return results[0]
 
     def report(self, kind, text, ticket):
         self.events.append((kind, text))
         if ticket:
             self.gate.respond("allow", ticket)
+
+    def test_agent_opens_new_embedded_tab_after_approval(self):
+        from UI.browser_view import WebTab
+        opened = []
+
+        def local_page(tab, url):
+            opened.append(url.toString())
+            tab.setHtml("<h1>New page</h1>", url)
+
+        with patch.object(WebTab, "setUrl", local_page):
+            result = self.run_step({"action": "open", "url": "https://books.test/new"})
+        self.assertIn("New page", result)
+        self.assertEqual(opened, ["https://books.test/new"])
+        self.assertEqual(self.pane.tabs.count(), 2)
+        self.assertEqual(self.events[0][0], "confirm")
+        self.assertIsNot(self.page, self.pane.active())
+
+    def test_switching_tabs_invalidates_a_click(self):
+        self.run_step({"action": "read"})
+        self.gate.report = lambda kind, text, ticket: self.events.append((kind, text))
+        future = self.pool.submit(self.browser.run, {"action": "click", "element": 2})
+        self.wait(lambda: self.gate.pending is not None)
+        self.pane.add_blank()
+        self.gate.respond("allow", self.gate.ticket)
+        self.wait(future.done)
+        self.assertIn("пропущено", future.result())
+        self.assertEqual(self.js("document.querySelector('main').innerText"), "")
 
     def test_attached_tab_is_read_before_first_model_request(self):
         provider = OllamaProvider(browser=self.browser)
@@ -170,9 +231,9 @@ class ChromiumTest(unittest.TestCase):
             ("Сколько на данной странице ссылок?", "Каталог", 45),
             ("Реши задачу по материалам", "Трёхзначная возвышенность", 2),
         ]:
-            self.page.set_content(f"<h1>{heading}</h1>" + '<a href="/test">Ссылка</a>' * count)
+            self.load(f"<h1>{heading}</h1>" + '<a href="/test">Ссылка</a>' * count)
             messages = [{"role": "user", "content": question}]
-            self.assertEqual(provider.chat(messages), "Ответ")
+            self.assertEqual(self.invoke(provider.chat, messages), "Ответ")
             self.assertEqual(len(messages), 1)
             request = provider._request.call_args
             self.assertEqual([tool["function"]["name"] for tool in request.kwargs["tools"]], ["browser"])
@@ -190,59 +251,67 @@ class ChromiumTest(unittest.TestCase):
         provider.read_tab = True
         self.gate.report = lambda *_: self.gate.respond("stop")
         with patch.object(provider, "_request") as request:
-            self.assertIn("остановлена", provider.chat([{"role": "user", "content": "Ссылки?"}]))
+            self.assertIn("остановлена", self.invoke(provider.chat, [{"role": "user", "content": "Ссылки?"}]))
             request.assert_not_called()
 
     def test_read_fill_click_scroll_and_permissions(self):
-        data = self.browser.run({"action": "read"})
+        data = self.run_step({"action": "read"})
         for value in ("скрытое значение", "невидимая строка", "текст редактора", "private=value", "Конец страницы"):
             self.assertNotIn(value, data)
         self.assertIn("Каталог книг", data)
         ids = {e["label"]: e["id"] for e in json.loads(data)["elements"]}
-        self.browser.run({"action": "fill", "element": ids["Книга"], "text": "Парус"})
-        self.assertEqual(self.page.locator("input").input_value(), "Парус")
-        result = self.browser.run({"action": "click", "element": ids["Искать"]})
+        self.run_step({"action": "fill", "element": ids["Книга"], "text": "Парус"})
+        self.assertEqual(self.js("document.querySelector('input').value"), "Парус")
+        result = self.run_step({"action": "click", "element": ids["Искать"]})
         self.assertIn("Результат поиска", result)
         self.assertEqual([e[0] for e in self.events].count("confirm"), 3)
         for _ in range(3):
-            result = self.browser.run({"action": "scroll_down"})
+            result = self.run_step({"action": "scroll_down"})
         self.assertIn("Конец страницы", result)
         self.browser.finish_turn()
         self.assertFalse(self.browser.targets)
         self.assertFalse(self.browser.allowed)
 
     def test_login_is_manual_and_never_returned_to_model(self):
-        self.page.set_content('<p>Приватная форма</p><input type="password"><input autocomplete="one-time-code">')
+        self.load('<p>Приватная форма</p><input type="password"><input autocomplete="one-time-code">')
         def login(kind, text, ticket):
-            if kind == "manual":
-                self.page.set_content("<p>Добро пожаловать</p>")
-            self.report(kind, text, ticket)
+            if kind != "manual":
+                self.report(kind, text, ticket)
+            else:
+                self.events.append((kind, text))
         self.gate.report = login
-        result = self.browser.run({"action": "read"})
+        future = self.pool.submit(self.browser.run, {"action": "read"})
+        self.wait(lambda: self.events and self.events[-1][0] == "manual")
+        self.load("<p>Добро пожаловать</p>")
+        self.gate.respond("allow", self.gate.ticket)
+        self.wait(future.done)
+        result = future.result()
         self.assertIn("Добро пожаловать", result)
         self.assertNotIn("Приватная форма", str(self.events) + result)
         self.assertEqual([e[0] for e in self.events].count("manual"), 1)
 
     def test_takeover_skips_pending_click(self):
-        self.browser.run({"action": "read"})
+        self.run_step({"action": "read"})
         def takeover(kind, text, ticket):
             if kind == "confirm":
                 self.gate.respond("take")
             else:
                 self.report(kind, text, ticket)
         self.gate.report = takeover
-        result = self.browser.run({"action": "click", "element": 2})
+        result = self.run_step({"action": "click", "element": 2})
         self.assertIn("Каталог книг", result)
-        self.assertEqual(self.page.locator("main").inner_text(), "")
+        self.assertEqual(self.js("document.querySelector('main').innerText"), "")
         self.assertIn("manual", [e[0] for e in self.events])
 
-    def test_changed_button_and_cross_site_redirect(self):
-        self.browser.run({"action": "read"})
-        self.page.locator("button").evaluate("el => el.innerText='Купить'")
-        self.assertIn("пропущено", self.browser.run({"action": "click", "element": 2}))
-        self.assertEqual(self.page.locator("main").inner_text(), "")
-        self.browser.run({"action": "read"})
-        data = self.browser.run({"action": "click", "element": 3})
+    def test_changed_button_and_cross_site_navigation(self):
+        self.run_step({"action": "read"})
+        self.js("document.querySelector('button').innerText='Купить'")
+        self.assertIn("пропущено", self.run_step({"action": "click", "element": 2}))
+        self.assertEqual(self.js("document.querySelector('main').innerText"), "")
+        self.run_step({"action": "read"})
+        self.load("<p>Аккаунт</p>", "https://other.test/account?private=value")
+        self.assertIn("изменилась", self.run_step({"action": "click", "element": 3}))
+        data = self.run_step({"action": "read"})
         self.assertIn("https://other.test", data)
         self.assertNotIn("private=value", data)
-        self.assertEqual([e[0] for e in self.events].count("confirm"), 4)
+        self.assertEqual([e[0] for e in self.events].count("confirm"), 3)

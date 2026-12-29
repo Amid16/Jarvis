@@ -1,6 +1,9 @@
 """Снимок видимой области. Модель получает текст и номера, без HTML и значений полей."""
 
-# Оба скрипта постоянны. Параметры модели никогда не исполняются как код.
+import json
+
+# Скрипты работают в изолированном мире Qt. Страница не видит ссылки
+# на элементы снимка. Аргументы передаются только как значения JSON.
 _HELPERS = r"""
 const clipped = (s, n) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
 const inView = r => r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0
@@ -31,15 +34,16 @@ const describe = el => {
 };
 """
 
-_SNAPSHOT = "() => {" + _HELPERS + r"""
-if (needsUser()) return {data: {login:true}, nodes: {}};
-const nodes = {}, elements = [];
+_SNAPSHOT = r"""
+globalThis.jarvisNodes = Object.create(null);
+if (needsUser()) return {login:true};
+const nodes = globalThis.jarvisNodes, elements = [];
 for (const el of document.querySelectorAll(
     'a[href],button,input,textarea,[contenteditable=true],[role=button],[role=link],[role=tab],[role=menuitem]')) {
     const info = describe(el);
     if (!info) continue;
     const id = elements.length + 1;
-    nodes[id] = el;
+    nodes[id] = new WeakRef(el);
     elements.push({id, ...info});
     if (id >= 30) break;
 }
@@ -56,32 +60,46 @@ while (walker.nextNode() && text.length < 2500) {
 }
 // Считаем ссылки в основном документе, включая область ниже экрана.
 // В модель передаём только число, без адресов и текста скрытых элементов.
-return {data: {text:text.trim(), elements, link_count:document.querySelectorAll('a[href]').length}, nodes};
-}"""
+return {text:text.trim(), elements, link_count:document.querySelectorAll('a[href]').length};
+"""
 
-_CHECK = "(el) => {" + _HELPERS + "return needsUser() ? null : describe(el);}"
+_ACT = r"""
+const [action, key, expected, text] = args;
+const el = globalThis.jarvisNodes?.[key]?.deref();
+if (!el || needsUser()) return false;
+const actual = describe(el);
+if (!actual || actual.kind !== expected.kind || actual.label !== expected.label ||
+        actual.href !== expected.href) return false;
+if (action === 'click') {
+    el.click();
+} else if (action === 'fill' && actual.kind === 'field') {
+    el.focus();
+    if (el.isContentEditable) el.textContent = text;
+    else {
+        const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, text);
+    }
+    el.dispatchEvent(new Event('input', {bubbles:true}));
+    el.dispatchEvent(new Event('change', {bubbles:true}));
+} else if (action === 'enter' && actual.kind === 'field') {
+    el.focus();
+    const opts = {key:'Enter', code:'Enter', bubbles:true, cancelable:true};
+    const proceed = el.dispatchEvent(new KeyboardEvent('keydown', opts));
+    if (proceed && el.form) el.form.requestSubmit();
+    el.dispatchEvent(new KeyboardEvent('keyup', opts));
+} else return false;
+return true;
+"""
+
+_SCRIPTS = {
+    "read": _SNAPSHOT,
+    "act": _ACT,
+    "scroll": "window.scrollBy({top:innerHeight * (args[0] ? 0.8 : -0.8), behavior:'instant'}); return true;",
+}
 
 
-def describe_element(element):
-    return element.evaluate(_CHECK)
-
-
-def inspect_page(page):
-    snapshot = page.evaluate_handle(_SNAPSHOT)
-    # Считываем оба свойства за одно обращение к браузеру.
-    properties = {}
-    try:
-        properties = snapshot.get_properties()
-        result = properties["data"].json_value()
-        handles = properties["nodes"].get_properties()
-        targets = {}
-        for item in result.get("elements", []):
-            key = str(item["id"])
-            # Адрес нужен только для локального подтверждения и проверки перед кликом.
-            targets[key] = (handles[key].as_element(), {k: v for k, v in item.items() if k != "id"})
-            item.pop("href")
-        return result, targets
-    finally:
-        for value in properties.values():
-            value.dispose()
-        snapshot.dispose()
+def page_script(command, url, args):
+    # Проверяем адрес внутри того же вызова, что и чтение или действие.
+    return ("((url,args) => {if (location.href !== url) return null;\n"
+            + _HELPERS + _SCRIPTS[command] + "\n})("
+            + json.dumps(url) + "," + json.dumps(args) + ")")
