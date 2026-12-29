@@ -80,11 +80,13 @@ class JarvisWorker(QObject):
         except Exception as error:
             self.failed.emit(f"Не удалось загрузить историю. {error}")
 
-    @pyqtSlot(str)
-    def send(self, text):
+    @pyqtSlot(str, bool)
+    def send(self, text, read_tab):
+        self.jarvis.provider.read_tab = read_tab
         try:
             reply = self.jarvis.handle_message(text)
         finally:
+            self.jarvis.provider.read_tab = False
             self.browser.finish_turn()
         self.reply_ready.emit(self.jarvis.chat_id, reply)
 
@@ -150,7 +152,7 @@ class JarvisWorker(QObject):
 
 
 class MainWindow(QMainWindow):
-    send_requested = pyqtSignal(str)
+    send_requested = pyqtSignal(str, bool)
     speech_requested = pyqtSignal(str, object)
     switch_requested = pyqtSignal(int)
     search_requested = pyqtSignal(str)
@@ -248,6 +250,7 @@ class MainWindow(QMainWindow):
             self.drafts[self.current] = self.view.line.toPlainText()
         self.current = key
         self.view.line.setPlainText(self.drafts.pop(key, ""))
+        self.view.read_tab.setChecked(False)
         self.view.show_chat(messages)
         self.view.browser_panel.reset()
         self.on_ready()
@@ -284,7 +287,7 @@ class MainWindow(QMainWindow):
         self.view.set_status("Думаю…")
         self.view.set_generating(True)
         self.view.append_message("user", text)
-        self.send_requested.emit(text)
+        self.send_requested.emit(text, self.view.read_tab.isChecked())
 
     def browser_response(self, decision, ticket):
         if decision == "stop":
@@ -348,9 +351,13 @@ class MainWindow(QMainWindow):
     def on_browser_ready(self, error):
         if not self.closing:
             self.on_ready()
+            self.view.read_tab.setChecked(not error)
+            if not error:
+                self.view.read_tab.show()
             self.view.browser_panel.update_step("idle", error or
-                "Управляете вы. Войдите в сервис в отдельном окне, затем напишите в чате, "
-                "что сделать на открытой странице. Пароли и коды вводите только на сайте.")
+                "Откройте нужную вкладку в Chrome и задайте вопрос. Перед каждым ответом "
+                "JARVIS запросит доступ к странице. Для обычного чата снимите «Читать вкладку». "
+                "Пароли и коды вводите только на сайте.")
 
     def on_browser_event(self, kind, text, ticket):
         if self.closing or self.worker.gate.cancelled:

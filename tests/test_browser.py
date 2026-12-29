@@ -162,6 +162,37 @@ class ChromiumTest(unittest.TestCase):
         if ticket:
             self.gate.respond("allow", ticket)
 
+    def test_attached_tab_is_read_before_first_model_request(self):
+        provider = OllamaProvider(browser=self.browser)
+        provider.read_tab = True
+        provider._request = Mock(return_value={"message": {"content": "Ответ"}})
+        for question, heading, count in [
+            ("Сколько на данной странице ссылок?", "Каталог", 45),
+            ("Реши задачу по материалам", "Трёхзначная возвышенность", 2),
+        ]:
+            self.page.set_content(f"<h1>{heading}</h1>" + '<a href="/test">Ссылка</a>' * count)
+            messages = [{"role": "user", "content": question}]
+            self.assertEqual(provider.chat(messages), "Ответ")
+            self.assertEqual(len(messages), 1)
+            request = provider._request.call_args
+            self.assertEqual([tool["function"]["name"] for tool in request.kwargs["tools"]], ["browser"])
+            result = request.args[0][-1]
+            self.assertEqual(result["tool_name"], "browser")
+            snapshot = json.loads(result["content"])
+            self.assertIn(heading, snapshot["text"])
+            self.assertEqual(snapshot["link_count"], count)
+            self.assertLessEqual(len(snapshot["elements"]), 30)
+            self.browser.finish_turn()
+        self.assertEqual(sum(kind == "confirm" for kind, _ in self.events), 2)
+
+    def test_cancel_attached_read_sends_nothing_to_model(self):
+        provider = OllamaProvider(browser=self.browser)
+        provider.read_tab = True
+        self.gate.report = lambda *_: self.gate.respond("stop")
+        with patch.object(provider, "_request") as request:
+            self.assertIn("остановлена", provider.chat([{"role": "user", "content": "Ссылки?"}]))
+            request.assert_not_called()
+
     def test_read_fill_click_scroll_and_permissions(self):
         data = self.browser.run({"action": "read"})
         for value in ("скрытое значение", "невидимая строка", "текст редактора", "private=value", "Конец страницы"):

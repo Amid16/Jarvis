@@ -132,7 +132,10 @@ class BrowserSession:
                 return page
         if not pages:
             raise BrowserUnavailable("Окно браузера закрыто.")
-        return pages[-1]
+        if len(pages) > 1:
+            raise BrowserUnavailable("Не удалось определить активную вкладку. Разверните Chrome JARVIS "
+                                     "и выберите нужную вкладку.")
+        return pages[0]
 
     def open_manual(self):
         """Открытие по кнопке не отправляет модели никаких данных."""
@@ -177,7 +180,7 @@ class BrowserSession:
         if not site:
             raise _Takeover
         if site not in self.allowed:
-            self.gate.wait(f"Разрешить JARVIS читать видимый текст на {site} до конца этого ответа?")
+            self.gate.wait(f"Разрешить JARVIS читать видимый текст и считать ссылки на {site} до конца этого ответа?")
             if origin(page.url) != site or self._page() != page:
                 raise _Takeover
             self.allowed.add(site)

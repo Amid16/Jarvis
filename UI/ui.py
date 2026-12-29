@@ -11,7 +11,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtSvg import QSvgRenderer
 from UI.browser_panel import BrowserPanel
 from PyQt6.QtWidgets import (
-    QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
     QTextBrowser, QTextEdit, QVBoxLayout, QWidget,
 )
@@ -424,8 +424,12 @@ class ChatView(QWidget):
         brand = label("JARVIS", "brand")
         brand.setFixedHeight(36)
         header.addWidget(brand)
-        self.browser = button("globe", "Открыть браузер для входа на сайты", " Браузер", "tools", 17)
+        self.browser = button("globe", "Открыть Chrome и включить чтение вкладки", " Браузер", "tools", 17)
         header.addWidget(self.browser)
+        self.read_tab = QCheckBox("Читать вкладку")
+        self.read_tab.setToolTip("Запрашивать доступ к активной вкладке перед каждым ответом в этом чате")
+        self.read_tab.hide()
+        header.addWidget(self.read_tab)
         header.addStretch()
         self.dot = QLabel()
         self.dot.setFixedSize(7, 7)
@@ -560,7 +564,7 @@ class ChatView(QWidget):
 
     def _update_controls(self):
         available = not self._busy and not self._recording
-        for widget in (self.new_chat, self.history, self.memory, self.browser, self.line,
+        for widget in (self.new_chat, self.history, self.memory, self.browser, self.read_tab, self.line,
                        self.tools, self.hints, self.attach):
             widget.setEnabled(available)
         self.mic.setEnabled(not self._busy)

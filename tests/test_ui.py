@@ -108,6 +108,29 @@ class ChatTest(unittest.TestCase):
         QTest.mouseClick(message.viewport(), Qt.MouseButton.LeftButton, pos=message.cursorRect(cursor).center())
         open_url.assert_called_once_with(QUrl(link))
 
+    def test_browser_button_attaches_tab_until_disabled_or_chat_switch(self):
+        worker = self.window.worker
+        states = []
+
+        def answer(*args, **kwargs):
+            states.append(worker.jarvis.provider.read_tab)
+            return "Ответ"
+
+        self.chat.side_effect = answer
+        with patch.object(worker.browser, "open_manual"):
+            self.view.browser.click()
+            self.wait_for(self.view.line.isEnabled)
+        self.assertTrue(self.view.read_tab.isVisible())
+        self.send("Сколько здесь ссылок?")
+        self.send("Реши задачу по материалам")
+        self.view.read_tab.click()
+        self.send("Обычный чат")
+        self.assertEqual(states, [True, True, False])
+        self.view.read_tab.click()
+        self.view.new_chat.click()
+        self.wait_for(self.view.line.isEnabled)
+        self.assertFalse(self.view.read_tab.isChecked())
+
     def test_browser_manual_start_and_handoff_do_not_block_ui(self):
         panel = self.view.browser_panel
         worker = self.window.worker

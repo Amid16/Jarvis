@@ -81,6 +81,7 @@ class OllamaProvider(AIProvider):
 
     def __init__(self, browser=None, stream: OllamaStream | None = None):
         self.browser = browser
+        self.read_tab = False
         self.stream = stream
 
     def _check_stop(self):
@@ -107,14 +108,21 @@ class OllamaProvider(AIProvider):
         for turn in range(MAX_CHAT_TOOL_ROUNDS + MAX_BROWSER_STEPS):
             if (not browser_steps and turn >= MAX_CHAT_TOOL_ROUNDS) or browser_steps >= MAX_BROWSER_STEPS:
                 break
-            result = self._request(
-                working_messages,
-                model=OLLAMA_CHAT_MODEL,
-                tools=tools,
-                temperature=CHAT_TEMPERATURE,
-                num_ctx=CHAT_NUM_CTX
-            )
-            message = result["message"]
+            if turn == 0 and self.read_tab and self.browser is not None:
+                # Обрабатываем обязательное чтение тем же путём, что и вызов
+                # модели. Сохраняются подтверждение, остановка и изоляция сайта.
+                message = {"role": "assistant", "content": "", "tool_calls": [
+                    {"function": {"name": "browser", "arguments": {"action": "read"}}}
+                ]}
+            else:
+                result = self._request(
+                    working_messages,
+                    model=OLLAMA_CHAT_MODEL,
+                    tools=tools,
+                    temperature=CHAT_TEMPERATURE,
+                    num_ctx=CHAT_NUM_CTX
+                )
+                message = result["message"]
             self._check_stop()
             if self.browser is not None and self.browser.gate.cancelled:
                 return "Работа в браузере остановлена."

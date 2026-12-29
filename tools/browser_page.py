@@ -54,7 +54,9 @@ while (walker.nextNode() && text.length < 2500) {
     range.selectNodeContents(node);
     if (inView(range.getBoundingClientRect())) text += clipped(node.data, 2500 - text.length) + ' ';
 }
-return {data: {text:text.trim(), elements}, nodes};
+// Считаем ссылки в основном документе, включая область ниже экрана.
+// В модель передаём только число, без адресов и текста скрытых элементов.
+return {data: {text:text.trim(), elements, link_count:document.querySelectorAll('a[href]').length}, nodes};
 }"""
 
 _CHECK = "(el) => {" + _HELPERS + "return needsUser() ? null : describe(el);}"
