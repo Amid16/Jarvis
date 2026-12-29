@@ -10,10 +10,12 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QSettings, Qt, QUrl
+from PyQt6.QtCore import QMimeData, QSettings, Qt, QUrl
+from PyQt6.QtGui import QImage
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QTextBrowser
 
+from UI.attachments import ImageStrip
 from UI.ui import ChatView, Message
 from UI.browser_view import QWebEngineView
 from ui import MainWindow
@@ -340,7 +342,8 @@ class ChatTest(unittest.TestCase):
                 self.assertIn("https://library.test", panel.question.toPlainText())
                 panel.allow.click()
                 self.wait_for(self.view.line.isEnabled, 800)
-                self.assertIn(f"Library {index}", request.call_args.args[0][-1]["content"])
+                snapshot = next(msg for msg in request.call_args.args[0] if msg.get("tool_name") == "browser")
+                self.assertIn(f"Library {index}", snapshot["content"])
             self.assertEqual(request.call_count, 2)
             web.tabs.setCurrentIndex(0)
             self.assertIs(web.active(), first)
@@ -485,6 +488,80 @@ class ChatTest(unittest.TestCase):
         self.wait_for(self.view.browser_panel.allow.isVisible)
         self.close_window()
         self.assertTrue(gate.cancelled)
+
+    def test_image_preview_removal_drafts_and_history_after_restart(self):
+        self.send("Чат с картинкой")
+        first = self.window.current
+        image = QImage(180, 90, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.blue)
+        self.view.add_images([image])
+        data = self.view.attachments.images
+        self.view.light_theme.trigger()
+        self.assertEqual(self.view.attachments.images, data)
+        self.view.attachments.findChild(QPushButton, "thumbnail").click()
+        self.wait_for(lambda: isinstance(self.app.activeModalWidget(), QDialog))
+        self.app.activeModalWidget().reject()
+        self.view.attachments.findChild(QPushButton, "removeImage").click()
+        self.assertFalse(self.view.attachments.images)
+        self.assertFalse(self.view.send.isEnabled())
+        self.view.line.setPlainText("Какой цвет?")
+        self.view.add_images([image])
+        self.view.new_chat.click()
+        self.wait_for(self.view.line.isEnabled)
+        self.assertFalse(self.view.attachments.images)
+        self.send("Другой чат")
+        self.assertNotIn("images", self.chat.call_args.args[0][-1])
+        self.window.switch_chat(first)
+        self.wait_for(self.view.line.isEnabled)
+        self.assertEqual(self.view.line.toPlainText(), "Какой цвет?")
+        self.assertEqual(self.view.attachments.images, data)
+        self.view.send.click()
+        self.wait_for(self.view.line.isEnabled)
+        self.assertEqual(self.view.transcript.findChild(ImageStrip).images, data)
+        self.close_window()
+        self.start_window()
+        self.assertEqual(self.view.transcript.findChild(ImageStrip).images, data)
+        self.assertFalse(self.view.attachments.images)
+        self.assertFalse(self.view.send.isEnabled())
+        self.view.transcript.findChild(ImageStrip).findChild(QPushButton, "thumbnail").click()
+        self.wait_for(lambda: isinstance(self.app.activeModalWidget(), QDialog))
+        self.app.activeModalWidget().findChild(QPushButton, "suggestion").click()
+        self.assertEqual(self.view.attachments.images, data)
+        self.assertTrue(self.view.send.isEnabled())
+
+    def test_invalid_images_and_excess_files_keep_original_draft(self):
+        self.view.line.setPlainText("Черновик")
+        image = QImage(20, 20, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.blue)
+        self.view.add_images([image])
+        original = self.view.attachments.images
+        with TemporaryDirectory() as folder, patch.object(self.view, "warn") as warn:
+            path = Path(folder) / "broken.png"
+            path.write_bytes(b"not an image")
+            self.view.add_images([str(path)])
+            self.view.add_images([image] * 3)
+            self.assertEqual(warn.call_count, 2)
+        self.assertEqual(self.view.attachments.images, original)
+        self.assertEqual(self.view.line.toPlainText(), "Черновик")
+
+    def test_paste_text_and_local_file_and_keep_workspace_tool(self):
+        source = QMimeData()
+        source.setText("Вопрос")
+        self.view.line.insertFromMimeData(source)
+        self.assertEqual(self.view.line.toPlainText(), "Вопрос")
+        with TemporaryDirectory() as folder:
+            name = str(Path(folder) / "пример.png")
+            image = QImage(40, 90, QImage.Format.Format_RGB32)
+            image.fill(Qt.GlobalColor.red)
+            self.assertTrue(image.save(name))
+            source.setUrls([QUrl.fromLocalFile(name)])
+            self.view.line.insertFromMimeData(source)
+            self.assertEqual(len(self.view.attachments.images), 1)
+            self.assertEqual(self.view.line.toPlainText(), "Вопрос")
+            with patch("ui.WORKSPACE_DIR", folder), patch.object(self.view, "choose_image", return_value=name):
+                self.view.workspace_image.trigger()
+            self.assertIn("«пример.png»", self.view.line.toPlainText())
+            self.assertEqual(len(self.view.attachments.images), 1)
 
     def test_history_and_context(self):
         self.send("Первый вопрос")

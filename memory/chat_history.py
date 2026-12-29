@@ -2,7 +2,8 @@
 
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import groupby
 from pathlib import Path
 
 from config import BASE_DIR
@@ -17,9 +18,12 @@ class Turn:
     kind: str
     notes: list[str]
     actions: list[str]
+    images: tuple[bytes, ...] = field(default=(), repr=False)
 
     def visible(self):
         yield "user", self.question
+        if self.images:
+            yield "images", self.images
         for note in self.notes:
             yield "note", note
         if self.kind == "stopped":
@@ -54,6 +58,12 @@ class ChatHistory:
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS by_chat ON turns(chat_id, id);
+            CREATE TABLE IF NOT EXISTS turn_images (
+                turn_id INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                data BLOB NOT NULL,
+                PRIMARY KEY(turn_id, position)
+            );
             CREATE TABLE IF NOT EXISTS active (
                 client TEXT PRIMARY KEY, chat_id INTEGER REFERENCES chats(id) ON DELETE SET NULL
             );
@@ -98,11 +108,15 @@ class ChatHistory:
 
     def load(self, chat_id):
         rows = self.db.execute("""
-            SELECT question, answer, kind, notes, actions
-            FROM turns WHERE chat_id=? ORDER BY id
+            SELECT t.id, question, answer, kind, notes, actions, i.data
+            FROM turns AS t LEFT JOIN turn_images AS i ON i.turn_id=t.id
+            WHERE t.chat_id=? ORDER BY t.id, i.position
         """, (chat_id,))
-        for question, answer, kind, notes, actions in rows:
-            yield Turn(question, answer, kind, json.loads(notes), json.loads(actions))
+        for _, group in groupby(rows, key=lambda row: row[0]):
+            parts = list(group)
+            _, question, answer, kind, notes, actions, _ = parts[0]
+            images = tuple(row[-1] for row in parts if row[-1] is not None)
+            yield Turn(question, answer, kind, json.loads(notes), json.loads(actions), images)
 
     def append(self, turn):
         # Заголовок появляется только при первой отправке. Вопрос, ответ
@@ -113,12 +127,17 @@ class ChatHistory:
                 title = " ".join(turn.question.split())[:100]
                 chat_id = self.db.execute("INSERT INTO chats(title) VALUES (?)", (title,)).lastrowid
                 self._mark_active(chat_id)
-            self.db.execute("""
+            turn_id = self.db.execute("""
                 INSERT INTO turns(chat_id, question, answer, kind, notes, actions)
                 VALUES (?, ?, ?, ?, ?, ?)
             """, (chat_id, turn.question, turn.answer, turn.kind,
                   json.dumps(turn.notes, ensure_ascii=False),
-                  json.dumps(turn.actions, ensure_ascii=False)))
+                  json.dumps(turn.actions, ensure_ascii=False))).lastrowid
+            if turn.images:
+                self.db.executemany(
+                    "INSERT INTO turn_images(turn_id, position, data) VALUES (?, ?, ?)",
+                    ((turn_id, i, data) for i, data in enumerate(turn.images)),
+                )
         self.current = chat_id
 
     def close(self):

@@ -13,7 +13,7 @@ from ai.ollama import OllamaProvider
 from ai.stream import OllamaStream
 from config import USER_NAME, WORKSPACE_DIR
 from core.events import bus
-from core.jarvis import Jarvis, Reply
+from core.jarvis import Jarvis, Reply, message_text
 from memory.chat_history import ChatHistory
 from tools.browser import BrowserGate, BrowserSession, BrowserUnavailable, origin
 from UI.ui import ChatView
@@ -80,12 +80,12 @@ class JarvisWorker(QObject):
         except Exception as error:
             self.failed.emit(f"Не удалось загрузить историю. {error}")
 
-    @pyqtSlot(str, bool)
-    def send(self, text, read_tab):
+    @pyqtSlot(str, bool, object)
+    def send(self, text, read_tab, images):
         try:
             self.jarvis.provider.read_tab = read_tab
             try:
-                reply = self.jarvis.handle_message(text)
+                reply = self.jarvis.handle_message(text, images=images)
             finally:
                 self.jarvis.provider.read_tab = False
                 self.browser.finish_turn()
@@ -157,7 +157,7 @@ class JarvisWorker(QObject):
 
 
 class MainWindow(QMainWindow):
-    send_requested = pyqtSignal(str, bool)
+    send_requested = pyqtSignal(str, bool, object)
     speech_requested = pyqtSignal(str, object)
     switch_requested = pyqtSignal(int)
     search_requested = pyqtSignal(str)
@@ -229,7 +229,7 @@ class MainWindow(QMainWindow):
         self.view.history.itemActivated.connect(self.select_chat)
         self.view.memory.clicked.connect(self.request_memories)
         self.view.files.clicked.connect(self.open_folder)
-        self.view.attach.clicked.connect(self.select_image)
+        self.view.workspace_image.triggered.connect(self.select_image)
         self.view.mic.clicked.connect(self.dictate)
         self.view.browser.clicked.connect(self.open_browser)
         # При ожидании человека цикл событий рабочего потока занят.
@@ -255,9 +255,11 @@ class MainWindow(QMainWindow):
 
     def on_chat_loaded(self, key, messages):
         if self.initialized:
-            self.drafts[self.current] = self.view.line.toPlainText()
+            self.drafts[self.current] = (self.view.line.toPlainText(), self.view.attachments.images)
         self.current = key
-        self.view.line.setPlainText(self.drafts.pop(key, ""))
+        text, images = self.drafts.pop(key, ("", ()))
+        self.view.line.setPlainText(text)
+        self.view.attachments.set_images(images)
         self.view.read_tab.setChecked(False)
         self.view.show_chat(messages)
         self.view.browser_panel.reset()
@@ -283,11 +285,13 @@ class MainWindow(QMainWindow):
         self.switch_requested.emit(key)
 
     def submit(self):
-        text = self.view.line.toPlainText().strip()
-        if not text or not self.view.send.isEnabled():
+        images = self.view.attachments.images
+        text = message_text(self.view.line.toPlainText(), images)
+        if not self.view.send.isEnabled() or not text:
             return
         self.stop_speech()
         self.view.line.clear()
+        self.view.attachments.set_images(())
         self.worker.stream.reset()
         self.worker.gate.reset()
         self.view.browser_panel.reset()
@@ -297,7 +301,9 @@ class MainWindow(QMainWindow):
         if self.view.read_tab.isChecked() and not self.view.preview.isHidden():
             self.view.reveal_browser()
         self.view.append_message("user", text)
-        self.send_requested.emit(text, self.view.web.isVisible() and self.view.read_tab.isChecked())
+        if images:
+            self.view.append_message("images", images)
+        self.send_requested.emit(text, self.view.web.isVisible() and self.view.read_tab.isChecked(), images)
 
     def browser_response(self, decision, ticket):
         if decision == "stop":

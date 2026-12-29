@@ -83,6 +83,9 @@ def main():
             try:
                 jarvis.open_chat(int(command.removeprefix("открой чат ")))
                 for role, text in jarvis.transcript:
+                    if role == "images":
+                        print(f"[Изображений в сообщении — {len(text)}]")
+                        continue
                     print(f"{'Ты' if role == 'user' else JARVIS_NAME}: {text}")
             except (ValueError, OverflowError):
                 print("Укажи номер из списка «чаты».")

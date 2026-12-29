@@ -16,6 +16,7 @@
 import sqlite3
 import threading
 import urllib.error
+from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -62,6 +63,13 @@ class MemoryItem:
     id: int
     content: str
     created_at: str
+
+
+def message_text(text, images):
+    text = (text or "").strip()
+    if images and not text:
+        return "Опиши изображение." if len(images) == 1 else "Опиши изображения."
+    return text
 
 
 class Jarvis:
@@ -177,8 +185,8 @@ class Jarvis:
         # Счётчик относится к чату, включая реплики до переключения и перезапуска.
         self._chat_turns = chat_turns
 
-    def _save_turn(self, text, reply):
-        turn = Turn(text, reply.text, reply.kind, reply.notes, self.actions.take_pending())
+    def _save_turn(self, text, reply, images):
+        turn = Turn(text, reply.text, reply.kind, reply.notes, self.actions.take_pending(), images)
         self.transcript.extend(turn.visible())
         try:
             self.history.append(turn)
@@ -191,13 +199,13 @@ class Jarvis:
     # Главный метод
     # ------------------------------------------------------------------
 
-    def handle_message(self, text: str) -> Reply:
+    def handle_message(self, text: str, *, images: tuple[bytes, ...] = ()) -> Reply:
         """
         Обрабатывает сообщение пользователя: команды памяти, автоматическое
         запоминание, ответ модели. Никогда не бросает исключения — при
         сбое возвращает Reply(kind="error").
         """
-        text = (text or "").strip()
+        text = message_text(text, images)
 
         if not text:
             return Reply("", kind="empty")
@@ -218,11 +226,16 @@ class Jarvis:
                 # В консоли анализ мог остаться до следующего запроса.
                 if self._analysis_due:
                     self.run_pending_analysis()
-                reply = self._handle(text)
+                if images:
+                    # Подпись к картинке не должна выполнять команды удаления памяти.
+                    self._pending_forget = None
+                    reply = self._chat(text, images)
+                else:
+                    reply = self._handle(text)
             except Exception as error:
                 emit("error", f"Необработанная ошибка: {error}", level="error")
                 reply = Reply(f"Что-то пошло не так: {error}", kind="error")
-            self._save_turn(text, reply)
+            self._save_turn(text, reply, images)
             if self._analysis_due and self.background_memory:
                 self.run_pending_analysis()
             return reply
@@ -257,7 +270,7 @@ class Jarvis:
     # Обычный разговор
     # ------------------------------------------------------------------
 
-    def _chat(self, text: str) -> Reply:
+    def _chat(self, text: str, images: tuple[bytes, ...] = ()) -> Reply:
         self.conversation.add_user_message(text)
 
         emit("status", "thinking")
@@ -267,6 +280,9 @@ class Jarvis:
             now = datetime.now().strftime("%d.%m.%Y, %H:%M")
             request = f"Текущие дата и время: {now}.\n\nВопрос пользователя:\n{text}"
             messages[-1] = {"role": "user", "content": self.actions.with_history(request)}
+            # Не кладём base64 в Conversation, анализ памяти или контекст агента.
+            if images:
+                messages[-1]["images"] = [b64encode(data).decode("ascii") for data in images]
             if isinstance(self.provider, OllamaProvider):
                 role, previous = self.transcript[-1] if self.transcript else ("", "")
                 answer = self.provider.chat(

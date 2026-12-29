@@ -9,6 +9,7 @@ from PyQt6.QtGui import (
     QTextFormat, QTextOption,
 )
 from PyQt6.QtSvg import QSvgRenderer
+from UI.attachments import IMAGE_FILTER, MAX_IMAGES, ImageStrip, prepare_image
 from UI.theme import Theme
 from UI.browser_panel import BrowserPanel
 from UI.browser_view import BrowserPane, BrowserPreview
@@ -115,6 +116,10 @@ QPushButton#round, QPushButton#tools, QPushButton#send { border-radius: 6px; }
 QPushButton#tools, QPushButton#read { padding: 0 6px; font-size: 12px; color: $secondary; }
 QPushButton#read:checked, QPushButton#tools:checked { color: $accent; background: $tint; }
 QPushButton#read:checked:hover, QPushButton#tools:checked:hover { background: $tint_hover; }
+QPushButton#thumbnail { background: $canvas; border: 1px solid $border; border-radius: 8px; }
+QPushButton#thumbnail:hover { border-color: $focus; }
+QPushButton#removeImage { background: #333333; color: white; border-radius: 10px; font-size: 16px; }
+QPushButton#removeImage:hover { background: #b4252e; }
 QPushButton#send { background: $primary; }
 QPushButton#send:hover { background: $primary_hover; }
 QPushButton#send:disabled { background: transparent; }
@@ -177,6 +182,7 @@ class ElidedLabel(QLabel):
 
 class PromptEdit(QTextEdit):
     submitted = pyqtSignal()
+    images_pasted = pyqtSignal(list)
 
     def __init__(self):
         super().__init__()
@@ -189,6 +195,17 @@ class PromptEdit(QTextEdit):
         self.document().documentLayout().documentSizeChanged.connect(
             lambda size: self.setFixedHeight(min(146, max(22, ceil(size.height()) + 4)))
         )
+
+    def canInsertFromMimeData(self, source):
+        return source.hasImage() or any(url.isLocalFile() for url in source.urls()) or super().canInsertFromMimeData(source)
+
+    def insertFromMimeData(self, source):
+        if source.hasImage():
+            self.images_pasted.emit([source.imageData()])
+        elif paths := [url.toLocalFile() for url in source.urls() if url.isLocalFile()]:
+            self.images_pasted.emit(paths)
+        else:
+            super().insertFromMimeData(source)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -570,8 +587,14 @@ class ChatView(QWidget):
         outer.addWidget(self.browser_panel)
         self.composer = QFrame()
         self.composer.setObjectName("composer")
-        field = layout(self.composer, row=True, gap=6, margins=(12, 6, 6, 6))
+        box = layout(self.composer, gap=5, margins=(12, 6, 6, 6))
+        self.attachments = ImageStrip(self.composer, editable=True)
+        self.attachments.changed.connect(self._update_controls)
+        box.addWidget(self.attachments)
+        field = layout(row=True, gap=6)
+        box.addLayout(field)
         self.line = PromptEdit()
+        self.line.images_pasted.connect(self.add_images)
         field.addWidget(self.line, 1)
         self.send = self.button("enter", "Отправить (Enter)", style="send", size=17)
         self.stop_response = self.button("stop", "Остановить ответ (Esc)", style="send", size=18)
@@ -581,7 +604,8 @@ class ChatView(QWidget):
         field.addWidget(self.stop_response)
         outer.addWidget(self.composer)
         actions = layout(row=True, gap=2)
-        self.attach = self.button("plus", "Выбрать изображение из рабочей папки", size=17)
+        self.attach = self.button("plus", "Прикрепить изображения или вставить скриншот (Ctrl+V)", size=17)
+        self.attach.clicked.connect(self.choose_attachments)
         self.mic = self.button("mic", "Диктовать", size=16)
         self.tools = self.button("tune", "Инструменты JARVIS", " Инструменты", "tools", 15)
         self.read_tab = self.button("globe", "Запрашивать доступ к активной вкладке перед каждым ответом",
@@ -620,7 +644,29 @@ class ChatView(QWidget):
         for title, prompt in (("Создать презентацию", "Создай презентацию на тему "),
                               ("Создать таблицу", "Создай таблицу Excel с ")):
             self.tool_menu.addAction(title).triggered.connect(lambda _, p=prompt: self.insert_prompt(p))
+        self.tool_menu.addSeparator()
+        self.workspace_image = self.tool_menu.addAction("Вставить имя картинки из рабочей папки")
         outer.addWidget(self.hints)
+
+    def choose_attachments(self):
+        names, _ = QFileDialog.getOpenFileNames(self, "Прикрепить изображения", "", IMAGE_FILTER)
+        if names:
+            self.add_images(names)
+
+    def add_images(self, sources, *, prepared=False):
+        if self._busy or self._recording:
+            self.warn("Дождитесь окончания ответа или записи.")
+            return
+        if len(self.attachments.images) + len(sources) > MAX_IMAGES:
+            self.warn(f"К одному сообщению можно прикрепить до {MAX_IMAGES} изображений.")
+            return
+        try:
+            images = tuple(sources) if prepared else tuple(prepare_image(source) for source in sources)
+        except (ValueError, OSError) as error:
+            self.warn(str(error))
+            return
+        self.attachments.set_images(self.attachments.images + images)
+        self.line.setFocus()
 
     def _popup(self, menu, anchor):
         point = anchor.rect().bottomLeft()
@@ -775,7 +821,8 @@ class ChatView(QWidget):
         self.web.minimize_button.setEnabled(available)
         self.web.maximize_button.setEnabled(available or self.chat_column.isHidden())
         self.mic.setEnabled(not self._busy)
-        self.send.setEnabled(available and bool(self.line.toPlainText().strip()))
+        self.attachments.setEnabled(available)
+        self.send.setEnabled(available and bool(self.line.toPlainText().strip() or self.attachments.images))
 
     def show_history(self, chats, current):
         self.history.clear()
@@ -841,6 +888,11 @@ class ChatView(QWidget):
         self._scroll_if_following()
 
     def _message_widget(self, role, text):
+        if role == "images":
+            strip = ImageStrip(self.transcript)
+            strip.attach_again.connect(lambda data: self.add_images([data], prepared=True))
+            strip.set_images(text)
+            return strip
         if role == "note":
             note = label(text, "note")
             note.setWordWrap(True)
@@ -946,7 +998,7 @@ class ChatView(QWidget):
     def choose_image(self, root):
         return QFileDialog.getOpenFileName(
             self, "Выберите изображение в рабочей папке", root,
-            "Изображения (*.jpg *.jpeg *.png *.bmp *.gif *.tif *.tiff *.webp)",
+            IMAGE_FILTER,
         )[0]
 
     def warn(self, text):

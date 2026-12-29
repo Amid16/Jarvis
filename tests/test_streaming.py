@@ -1,5 +1,6 @@
 """Потоковые ответы через локальный HTTP-сервер. Не требует запущенной Ollama."""
 
+import base64
 import json
 import os
 import threading
@@ -12,6 +13,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QImage
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QLabel, QPushButton
 
@@ -131,6 +133,66 @@ class StreamWindowTest(unittest.TestCase):
         self.wait(lambda: self.view.streaming and self.view.streaming.body and self.view.streaming.body.isVisible())
         self.assertTrue(self.view.stop_response.isVisible())
         self.assertEqual(self.view.streaming.body.toPlainText(), "При")
+
+    def test_pasted_screenshot_reaches_chat_once_as_pixels_with_its_question(self):
+        image = QImage(512, 288, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.red)
+        image.setText("Comment", "private-metadata")
+        self.app.clipboard().setImage(image)
+        self.addCleanup(self.app.clipboard().clear)
+        self.view.line.setPlainText("Какого цвета фон?")
+        QTest.keyClick(self.view.line, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(len(self.view.attachments.images), 1)
+        self.assertEqual(self.view.line.toPlainText(), "Какого цвета фон?")
+        self.server.resume.set()
+        QTest.keyClick(self.view.line, Qt.Key.Key_Return)
+        self.wait(self.view.line.isEnabled)
+        self.assertEqual(len(self.server.requests), 1)
+        request = self.server.requests[0]
+        self.assertEqual(request["model"], "qwen3-vl:8b")
+        self.assertTrue(request["stream"])
+        self.assertNotIn("think", request)
+        question = request["messages"][-1]
+        self.assertEqual(question["role"], "user")
+        self.assertIn("Какого цвета фон?", question["content"])
+        self.assertEqual(len(question["images"]), 1)
+        data = base64.b64decode(question["images"][0], validate=True)
+        self.assertNotIn(b"private-metadata", data)
+        received = QImage.fromData(data)
+        self.assertEqual(received.size(), image.size())
+        self.assertEqual(received.pixelColor(42, 42), image.pixelColor(42, 42))
+        self.assertFalse(self.view.attachments.images)
+        self.assertTrue(self.view.attachments.isHidden())
+        self.assertFalse(any("images" in m for m in self.window.worker.jarvis.conversation.messages))
+        self.send()
+        self.wait(self.view.line.isEnabled)
+        following = self.server.requests[-1]
+        self.assertEqual(following["model"], request["model"])
+        self.assertFalse(any("images" in m for m in following["messages"]))
+
+    def test_image_only_message_from_files_outside_workspace(self):
+        with TemporaryDirectory() as folder:
+            files = []
+            for name, color in (("one", Qt.GlobalColor.red), ("two", Qt.GlobalColor.green)):
+                image = QImage(2560, 1440, QImage.Format.Format_RGB32)
+                image.fill(color)
+                path = str(Path(folder) / (name + ".png"))
+                self.assertTrue(image.save(path))
+                files.append(path)
+            with patch("UI.ui.QFileDialog.getOpenFileNames", return_value=(files, "")):
+                self.view.attach.click()
+            self.assertTrue(self.view.send.isEnabled())
+            self.assertTrue(self.view.attachments.isVisible())
+            self.assertEqual(len(self.view.attachments.images), 2)
+            self.server.resume.set()
+            self.view.send.click()
+            self.wait(self.view.line.isEnabled)
+            question = self.server.requests[0]["messages"][-1]
+            self.assertNotIn(folder, question["content"])
+            self.assertIn("Опиши изображения.", question["content"])
+            images = [QImage.fromData(base64.b64decode(i)) for i in question["images"]]
+            self.assertEqual([im.width() for im in images], [1600, 1600])
+            self.assertEqual([im.pixelColor(0, 0).name() for im in images], ["#ff0000", "#00ff00"])
 
     def test_thinking_is_visible_and_grows_before_the_first_answer_token(self):
         next_chunk = threading.Event()

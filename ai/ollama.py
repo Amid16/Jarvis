@@ -123,10 +123,8 @@ class OllamaProvider(AIProvider):
 
     def __init__(self, browser=None, stream: OllamaStream | None = None):
         self.browser = browser
-        # У пользователя может остаться свой config.py из предыдущего релиза.
-        self.browser_model = getattr(config, "OLLAMA_BROWSER_MODEL", "").strip()
         if browser is not None:
-            browser.vision = bool(self.browser_model)
+            browser.vision = getattr(config, "BROWSER_SCREENSHOTS", False)
         self.read_tab = False
         self.stream = stream
 
@@ -152,7 +150,6 @@ class OllamaProvider(AIProvider):
 
         browser_steps = 0
         snapshots = []
-        model = OLLAMA_CHAT_MODEL
         image = None
 
         def request_chat(available_tools):
@@ -167,15 +164,20 @@ class OllamaProvider(AIProvider):
                     "images": [image],
                 }]
             try:
-                return self._request(current, model=model, tools=available_tools,
+                return self._request(current, model=OLLAMA_CHAT_MODEL, tools=available_tools,
                                      temperature=CHAT_TEMPERATURE, num_ctx=CHAT_NUM_CTX)
             except urllib.error.HTTPError as error:
-                if not browser_steps or not self.browser_model or error.code not in (400, 404):
-                    raise
-                raise RuntimeError(
-                    f"Ollama отклонила запрос браузера (HTTP {error.code}). Проверьте OLLAMA_BROWSER_MODEL "
-                    "в config.py и поддержку vision и tools. Для текстового режима оставьте имя пустым."
-                ) from None
+                if error.code == 404:
+                    raise RuntimeError(
+                        f"Проверьте OLLAMA_CHAT_MODEL в config.py. Для установки модели выполните "
+                        f"ollama pull {OLLAMA_CHAT_MODEL}"
+                    ) from None
+                if error.code == 400 and any(m.get("images") for m in current):
+                    raise RuntimeError(
+                        "Ollama отклонила запрос с изображением. Проверьте поддержку vision и tools "
+                        "у модели чата. Если скриншотов несколько, попробуйте отправить один."
+                    ) from None
+                raise
 
         for turn in range(MAX_CHAT_TOOL_ROUNDS + MAX_BROWSER_STEPS):
             if (not browser_steps and turn >= MAX_CHAT_TOOL_ROUNDS) or browser_steps >= MAX_BROWSER_STEPS:
@@ -214,8 +216,7 @@ class OllamaProvider(AIProvider):
                     else:
                         try:
                             content = self.browser.run(arguments)
-                            if self.browser_model:
-                                model = self.browser_model
+                            if self.browser.vision and isinstance(self.browser.image, str):
                                 image, self.browser.image = self.browser.image, None
                         except BrowserStopped:
                             self._check_stop()

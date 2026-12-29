@@ -30,18 +30,17 @@ def step(action, **args):
 
 class BrowserTest(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch("config.OLLAMA_BROWSER_MODEL", "", create=True))
+        self.enterContext(patch("config.BROWSER_SCREENSHOTS", False, create=True))
 
-    def test_missing_vision_model_explains_how_to_restore_text_mode(self):
+    def test_missing_chat_model_explains_how_to_install_it(self):
         browser = Mock()
         browser.gate.cancelled = False
         browser.run.return_value = "Снимок"
         browser.image = None
-        with patch("config.OLLAMA_BROWSER_MODEL", "missing"):
-            provider = OllamaProvider(browser=browser)
+        provider = OllamaProvider(browser=browser)
         provider.read_tab = True
         provider._request = Mock(side_effect=HTTPError("", 404, "missing", {}, None))
-        with self.assertRaisesRegex(RuntimeError, "OLLAMA_BROWSER_MODEL"):
+        with self.assertRaisesRegex(RuntimeError, "ollama pull " + OLLAMA_CHAT_MODEL):
             provider.chat([])
         browser.run.assert_called_once()
 
@@ -147,7 +146,7 @@ class ChromiumTest(unittest.TestCase):
     def setUp(self):
         from UI.browser_view import WebPage, QWebEngineProfile
 
-        self.enterContext(patch("config.OLLAMA_BROWSER_MODEL", "", create=True))
+        self.enterContext(patch("config.BROWSER_SCREENSHOTS", False, create=True))
         self.enterContext(patch("UI.browser_view.create_profile", QWebEngineProfile))
         # setHtml использует data: только для тестовых документов.
         accept = WebPage.acceptNavigationRequest
@@ -440,13 +439,13 @@ class ChromiumTest(unittest.TestCase):
         from PyQt6.QtGui import QImage
         self.load("""<h1>Lesson 1</h1><button onclick="document.querySelector('h1').innerText='Lesson 2'">
             Continue</button>""")
-        with patch("config.OLLAMA_BROWSER_MODEL", "vision-test"):
+        with patch("config.BROWSER_SCREENSHOTS", True):
             provider = OllamaProvider(browser=self.browser)
         provider.read_tab = True
         requests = []
 
         def request(messages, model, tools, **kwargs):
-            self.assertEqual(model, "vision-test")
+            self.assertEqual(model, OLLAMA_CHAT_MODEL)
             images = [image for message in messages for image in message.get("images", [])]
             self.assertEqual(len(images), 1)
             self.assertEqual(messages[-1]["role"], "user")
