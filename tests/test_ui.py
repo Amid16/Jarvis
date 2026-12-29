@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtCore import QSettings, Qt, QUrl
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QTextBrowser
 
@@ -25,6 +25,9 @@ class ChatTest(unittest.TestCase):
 
     def setUp(self):
         folder = Path(self.enterContext(TemporaryDirectory()))
+        settings = self.enterContext(patch("UI.ui.QSettings"))
+        settings.Status = QSettings.Status
+        settings.side_effect = lambda *_: QSettings(str(folder / "ui.ini"), QSettings.Format.IniFormat)
         if QWebEngineView is not None:
             from UI.browser_view import QWebEngineProfile
             self.enterContext(patch("UI.browser_view.create_profile", QWebEngineProfile))
@@ -82,6 +85,81 @@ class ChatTest(unittest.TestCase):
             self.assertEqual(widget.findChild(Message).toPlainText(), text)
         self.view.show_chat([])
         self.assertEqual(self.view.messages.count(), 0)
+
+    def test_theme_menu_changes_current_chat_and_persists_on_restart(self):
+        view = self.view
+        self.window.resize(1160, 680)
+        self.wait_for(view.options.isVisible)
+        self.assertFalse(view.light_theme.isChecked())
+        self.chat.return_value = "Ответ\n\n```python\nprint(7)\n```"
+        self.send("Пример")
+        view.line.setPlainText("Черновик")
+        answer = view.transcript.findChild(Message, "assistant")
+        before = answer.toPlainText()
+        dark_style = view.styleSheet()
+        dark_icon = view.options.icon().cacheKey()
+        dark_code = answer.code_blocks[0].blockFormat().background().color()
+        view.options.click()
+        self.wait_for(lambda: self.app.activePopupWidget() is not None)
+        menu = self.app.activePopupWidget()
+        self.assertIn(view.light_theme, menu.actions())
+        QTest.mouseClick(menu, Qt.MouseButton.LeftButton, pos=menu.actionGeometry(view.light_theme).center())
+        self.wait_for(view.light_theme.isChecked)
+        light_style = view.styleSheet()
+        self.assertNotEqual(light_style, dark_style)
+        self.assertIsNone(self.app.activeModalWidget())
+        self.assertNotEqual(view.options.icon().cacheKey(), dark_icon)
+        self.assertGreater(answer.code_blocks[0].blockFormat().background().color().lightness(),
+                           dark_code.lightness())
+        self.assertEqual(view.line.toPlainText(), "Черновик")
+        self.assertEqual(answer.toPlainText(), before)
+        self.assertIs(answer, view.transcript.findChild(Message, "assistant"))
+        self.close_window()
+        self.start_window()
+        self.assertTrue(self.view.light_theme.isChecked())
+        self.assertEqual(self.view.styleSheet(), light_style)
+        self.view.light_theme.trigger()
+        self.assertEqual(self.view.styleSheet(), dark_style)
+        self.close_window()
+        self.start_window()
+        self.assertFalse(self.view.light_theme.isChecked())
+        self.assertEqual(self.view.styleSheet(), dark_style)
+
+    @unittest.skipIf(QWebEngineView is None, "Нужен PyQt6-WebEngine")
+    def test_theme_keeps_browser_tabs_and_pending_permission(self):
+        view = self.view
+        view.browser.click()
+        self.wait_for(view.line.isEnabled)
+        view.web.add_blank()
+        current = view.web.active()
+        view.web.address.setText("https://library.test/books")
+        panel = view.browser_panel
+        gate = self.window.worker.gate
+
+        def ask(*args, **kwargs):
+            gate.wait("Разрешить чтение?")
+            return "Готово"
+
+        self.chat.side_effect = ask
+        view.line.setPlainText("Прочитай")
+        view.send.click()
+        self.wait_for(panel.allow.isVisible)
+        ticket = panel.ticket
+        widgets = (view.web, panel, view.preview)
+        styles = [widget.styleSheet() for widget in widgets]
+        view.light_theme.trigger()
+        for widget, old_style in zip(widgets, styles):
+            self.assertNotEqual(widget.styleSheet(), old_style)
+        self.assertIs(view.web.active(), current)
+        self.assertEqual(view.web.address.text(), "https://library.test/books")
+        self.assertEqual(view.web.tabs.count(), 2)
+        self.assertTrue(view.read_tab.isChecked())
+        self.assertEqual(panel.ticket, ticket)
+        self.assertTrue(panel.allow.isVisible())
+        self.assertFalse(view.line.isEnabled())
+        panel.allow.click()
+        self.wait_for(view.line.isEnabled)
+        self.assertEqual(view.transcript.findChild(Message, "assistant").toPlainText(), "Готово")
 
     def test_composer_and_copy(self):
         self.assertIsInstance(self.window.centralWidget(), ChatView)

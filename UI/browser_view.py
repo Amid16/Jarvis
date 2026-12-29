@@ -25,21 +25,21 @@ from tools.browser_page import page_script
 INSTALL = "Для встроенного браузера установите python -m pip install -U PyQt6-WebEngine и перезапустите JARVIS."
 
 STYLE = """
-QFrame#web { background: #20201f; border: 1px solid #343433; border-radius: 9px; }
+QFrame#web { background: $surface; border: 1px solid $border; border-radius: 9px; }
 QLineEdit#location { padding: 0 6px; background: transparent; border: 1px solid transparent;
-                     border-radius: 6px; font-size: 13px; color: #d3d2cb; placeholder-text-color: #aaa9a1; }
-QLineEdit#location:hover { background: #2a2a29; }
-QLineEdit#location:focus { background: #131313; border-color: #4774a4; }
-QPushButton#webAction { border-radius: 5px; color: #adaca6; font-size: 12px; }
-QPushButton#webAction:hover, QPushButton#tabClose:hover { background: #393938; }
+                     border-radius: 6px; font-size: 13px; color: $text; placeholder-text-color: $muted; }
+QLineEdit#location:hover { background: $hover; }
+QLineEdit#location:focus { background: $canvas; border-color: $focus; }
+QPushButton#webAction { border-radius: 5px; color: $muted; font-size: 12px; }
+QPushButton#webAction:hover, QPushButton#tabClose:hover { background: $selected; }
 QTabBar::tab { background: transparent; padding: 5px 8px; margin-right: 3px;
-               border-radius: 6px; color: #aaa; font-size: 12px; }
-QTabBar::tab:selected { background: #393938; color: #fff; }
-QTabBar::tab:!selected:hover { background: #2d2d2d; }
-QProgressBar { background: #30302e; border: none; }
-QProgressBar::chunk { background: #509fff; }
+               border-radius: 6px; color: $muted; font-size: 12px; }
+QTabBar::tab:selected { background: $selected; color: $heading; }
+QTabBar::tab:!selected:hover { background: $hover; }
+QProgressBar { background: $line; border: none; }
+QProgressBar::chunk { background: $ready; }
 QLabel#webTitle { font-size: 19px; font-weight: 600; }
-QLabel#webHint { color: #aaa9a1; font-size: 13px; }
+QLabel#webHint { color: $muted; font-size: 13px; }
 QPushButton#tabClose { border-radius: 4px; }
 """
 
@@ -101,10 +101,11 @@ class BrowserPane(QFrame):
     maximize = pyqtSignal()
     requested = pyqtSignal(str, object, object)
 
-    def __init__(self, icon):
+    def __init__(self, theme):
         super().__init__()
+        self.theme = theme
         self.setObjectName("web")
-        self.setStyleSheet(STYLE)
+        self.setStyleSheet(theme.style(STYLE))
         self.setMinimumWidth(280)
         self.profile = None
         self.serial = 0
@@ -123,7 +124,7 @@ class BrowserPane(QFrame):
             btn.setAccessibleName(hint)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setFixedSize(26, 26)
-            btn.setIcon(icon(name, "#bdbcb6"))
+            theme.bind(btn, name, "secondary")
             btn.setIconSize(QSize(16, 16))
             btn.clicked.connect(callback)
             layout.addWidget(btn)
@@ -180,7 +181,7 @@ class BrowserPane(QFrame):
         welcome.setContentsMargins(16, 10, 16, 10)
         welcome.addStretch()
         globe = QLabel()
-        globe.setPixmap(icon("globe", "#85857f").pixmap(35, 35))
+        theme.bind(globe, "globe", "muted", 35)
         globe.setAlignment(Qt.AlignmentFlag.AlignCenter)
         welcome.addWidget(globe)
         for text, name in (("Новая вкладка", "webTitle"),
@@ -198,7 +199,6 @@ class BrowserPane(QFrame):
         QShortcut("Ctrl+L", self, activated=self.focus_address)
         QShortcut("Ctrl+T", self, activated=self.add_blank)
         QShortcut("Ctrl+W", self, activated=lambda: self.close_tab(self.tabs.currentIndex()))
-        self.icon = icon
         self.hide()
 
     def resizeEvent(self, event):
@@ -211,8 +211,13 @@ class BrowserPane(QFrame):
         self.forward.setVisible(self.width() >= 410)
         self.minimize_button.setVisible(self.width() >= 340)
 
+    def refresh_theme(self):
+        self.setStyleSheet(self.theme.style(STYLE))
+        for index in range(self.stack.count()):
+            self.update_title(self.stack.widget(index))
+
     def set_expanded(self, expanded):
-        self.maximize_button.setIcon(self.icon("restore" if expanded else "maximize", "#bdbcb6"))
+        self.theme.bind(self.maximize_button, "restore" if expanded else "maximize", "secondary")
         hint = "Показать рядом с чатом" if expanded else "Развернуть"
         self.maximize_button.setToolTip(hint)
         self.maximize_button.setAccessibleName(hint)
@@ -226,7 +231,7 @@ class BrowserPane(QFrame):
             action.setChecked(i == self.tabs.currentIndex())
             action.triggered.connect(lambda _, index=i: self.tabs.setCurrentIndex(index))
         menu.addSeparator()
-        menu.addAction(self.icon("plus"), "Новая вкладка\tCtrl+T", self.add_blank)
+        menu.addAction(self.theme.icon("plus"), "Новая вкладка\tCtrl+T", self.add_blank)
         menu.addAction("Закрыть вкладку\tCtrl+W", lambda: self.close_tab(self.tabs.currentIndex()))
         menu.popup(self.tab_list.mapToGlobal(self.tab_list.rect().bottomLeft()))
 
@@ -237,7 +242,7 @@ class BrowserPane(QFrame):
             for btn in (self.back, self.forward):
                 menu.addAction(btn.toolTip(), btn.click).setEnabled(btn.isEnabled())
             menu.addSeparator()
-        menu.addAction(self.icon("plus"), "Новая вкладка\tCtrl+T", self.add_blank)
+        menu.addAction(self.theme.icon("plus"), "Новая вкладка\tCtrl+T", self.add_blank)
         menu.addAction("Свернуть в миниатюру", self.minimize_button.click).setEnabled(self.minimize_button.isEnabled())
         menu.addSeparator()
         menu.addAction("Увеличить", lambda: self.zoom(0.1))
@@ -280,8 +285,9 @@ class BrowserPane(QFrame):
         view.loadFinished.connect(lambda: self.update_nav(view))
         view.loadProgress.connect(lambda n: self.progress.setValue(n if n < 100 else 0)
                                   if view is self.active() else None)
-        index = self.tabs.addTab(self.icon("globe", "#aaa"), "Новая вкладка")
-        close = QPushButton(self.icon("close", "#bbb"), "")
+        index = self.tabs.addTab(self.theme.icon("globe", "muted"), "Новая вкладка")
+        close = QPushButton()
+        self.theme.bind(close, "close", "secondary")
         close.setObjectName("tabClose")
         close.setFixedSize(18, 18)
         close.setIconSize(QSize(13, 13))
@@ -322,7 +328,7 @@ class BrowserPane(QFrame):
         if index >= 0:
             title = view.title() or view.url().host() or "Новая вкладка"
             self.tabs.setTabText(index, title[:48].replace("&", "&&"))
-            self.tabs.setTabIcon(index, self.icon("globe", "#aaa") if view.icon().isNull() else view.icon())
+            self.tabs.setTabIcon(index, self.theme.icon("globe", "muted") if view.icon().isNull() else view.icon())
 
     def update_nav(self, view, location=False):
         if view is not self.active():
@@ -337,7 +343,7 @@ class BrowserPane(QFrame):
         self.back.setEnabled(view.history().canGoBack())
         self.forward.setEnabled(view.history().canGoForward())
         self.reload.setEnabled(not blank)
-        self.reload.setIcon(self.icon("close" if loading else "reload", "#d0d0d0"))
+        self.theme.bind(self.reload, "close" if loading else "reload", "secondary")
         self.reload.setToolTip("Остановить загрузку" if loading else "Обновить")
         if not loading:
             self.progress.setValue(0)
@@ -459,16 +465,17 @@ class BrowserPreview(QFrame):
     restore = pyqtSignal()
     dismiss = pyqtSignal()
 
-    def __init__(self, parent, composer, icon):
+    STYLE = """
+    QFrame#preview { background: $surface; border: 1px solid $border; border-radius: 9px; }
+    QLabel { color: $text; font-size: 12px; }
+    QPushButton { border-radius: 5px; }
+    QPushButton:hover { background: $selected; }
+    """
+
+    def __init__(self, parent, composer, theme):
         super().__init__(parent)
         self.composer = composer
         self.setObjectName("preview")
-        self.setStyleSheet("""
-            QFrame#preview { background: #222221; border: 1px solid #474745; border-radius: 9px; }
-            QLabel { color: #cecdc7; font-size: 12px; }
-            QPushButton { border-radius: 5px; }
-            QPushButton:hover { background: #414140; }
-        """)
         self.left = self.top = False
         self.setFixedSize(220, 151)
         box = QVBoxLayout(self)
@@ -482,7 +489,8 @@ class BrowserPreview(QFrame):
         header.addWidget(self.title, 1)
         for name, hint, signal in (("maximize", "Восстановить браузер", self.restore),
                                    ("close", "Скрыть браузер и отключить чтение", self.dismiss)):
-            button = QPushButton(icon(name, "#d0cfca"), "")
+            button = QPushButton()
+            theme.bind(button, name, "text")
             button.setFixedSize(24, 24)
             button.setIconSize(QSize(15, 15))
             button.setToolTip(hint)

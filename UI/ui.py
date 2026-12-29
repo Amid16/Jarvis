@@ -3,12 +3,13 @@
 from functools import lru_cache
 from math import ceil
 
-from PyQt6.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QSettings, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor, QIcon, QPainter, QPixmap, QShortcut, QTextBlockFormat, QTextCursor, QTextDocument,
     QTextFormat, QTextOption,
 )
 from PyQt6.QtSvg import QSvgRenderer
+from UI.theme import Theme
 from UI.browser_panel import BrowserPanel
 from UI.browser_view import BrowserPane, BrowserPreview
 from PyQt6.QtWidgets import (
@@ -59,7 +60,7 @@ PATHS = {
 
 
 @lru_cache(maxsize=64)
-def icon(name, color="#eeeeee"):
+def icon(name, color="#eeeeee", disabled=None):
     stroke = {"more": 3, "send": 2.2, "logo": 1.5}.get(name, 1.8)
     fill = color if name == "stop" else "none"
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
@@ -71,81 +72,68 @@ def icon(name, color="#eeeeee"):
     QSvgRenderer(svg.encode()).render(painter)
     painter.end()
     result = QIcon(pixmap)
-    if name == "send":
-        result.addPixmap(pixmap, QIcon.Mode.Disabled)
+    if disabled:
+        result.addPixmap(icon(name, disabled).pixmap(72, 72), QIcon.Mode.Disabled)
     return result
 
 
 SUGGESTIONS = (
-    ("doc", "#e7a65a", "Создать документ", "Создай документ Word на тему "),
-    ("globe", "#71b5fa", "Поиск в сети", "Найди в интернете "),
-    ("code", "#a68cff", "Написать код", "Напиши код на Python, который "),
-    ("idea", "#71cba0", "Придумать идеи", "Предложи идеи для "),
+    ("doc", "document", "Создать документ", "Создай документ Word на тему "),
+    ("globe", "search", "Поиск в сети", "Найди в интернете "),
+    ("code", "program", "Написать код", "Напиши код на Python, который "),
+    ("idea", "idea", "Придумать идеи", "Предложи идеи для "),
 )
 
 STYLE = """
-QWidget { color: #d7d6cf; font-size: 14px; background: transparent; border: 0; }
-QWidget#chat, QDialog { background: #0d0d0d; }
+QWidget { color: $text; font-size: 14px; background: transparent; border: 0; }
+QWidget#chat, QDialog { background: $canvas; }
 QSplitter::handle { background: transparent; }
-QSplitter::handle:hover { background: #244669; border-radius: 4px; }
-QFrame#sidebar { background: #191918; border-right: 1px solid #2e2e2d; }
-QLabel#brand { font-weight: 600; font-size: 15px; color: #f1f0eb; }
-QLabel#status { color: #a4a39c; font-size: 12px; }
-QLabel#title, QLabel#note { color: #9e9d96; font-size: 14px; }
-QLabel#section { color: #96958e; font-size: 12px; padding: 18px 9px 5px; }
-QLabel#heading { font-size: 27px; font-weight: 600; color: #efeee8; }
-QLabel#footnote { color: #919089; font-size: 12px; }
-QLabel#avatar { background: #313130; border-radius: 14px; color: #e7e6df; font-weight: 600; }
-QFrame#profile { border-top: 1px solid #282827; }
+QSplitter::handle:hover { background: $tint_hover; border-radius: 4px; }
+QFrame#sidebar { background: $sidebar; border-right: 1px solid $line; }
+QLabel#brand { font-weight: 600; font-size: 15px; color: $heading; }
+QLabel#status { color: $muted; font-size: 12px; }
+QLabel#title, QLabel#note { color: $muted; font-size: 14px; }
+QLabel#section { color: $muted; font-size: 12px; padding: 18px 9px 5px; }
+QLabel#heading { font-size: 27px; font-weight: 600; color: $heading; }
+QLabel#footnote { color: $muted; font-size: 12px; }
+QLabel#avatar { background: $selected; border-radius: 14px; color: $heading; font-weight: 600; }
+QFrame#profile { border-top: 1px solid $line; }
 QPushButton, QLineEdit { padding: 0; border-radius: 6px; }
-QPushButton:hover, QLineEdit:hover, QLineEdit:focus { background: #2e2e2c; }
-QPushButton:pressed { background: #393938; }
-QPushButton:disabled { color: #888; }
+QPushButton:hover, QLineEdit:hover, QLineEdit:focus { background: $hover; }
+QPushButton:pressed { background: $selected; }
+QPushButton:disabled { color: $disabled; }
 QPushButton#nav { text-align: left; padding-left: 9px; font-size: 14px; }
-QLineEdit { padding: 0 9px 0 32px; font-size: 14px; placeholder-text-color: #d7d6cf; }
+QLineEdit { padding: 0 9px 0 32px; font-size: 14px; placeholder-text-color: $text; }
 QListWidget { outline: none; font-size: 13px; }
 QListWidget::item { height: 31px; padding: 0 9px; border-radius: 6px; }
-QListWidget::item:hover { background: #272726; }
-QListWidget::item:selected { background: #373735; color: #fafafa; }
-QFrame#composer { background: #20201f; border: 1px solid #3c3c39; border-radius: 11px; }
-QTextEdit#editor { font-size: 14px; selection-background-color: #37608e; placeholder-text-color: #999890; }
+QListWidget::item:hover { background: $hover; }
+QListWidget::item:selected { background: $selected; color: $heading; }
+QFrame#composer { background: $surface; border: 1px solid $border; border-radius: 11px; }
+QTextEdit, QLineEdit, QPlainTextEdit { selection-background-color: $highlight; selection-color: $heading; }
+QTextEdit#editor { font-size: 14px; placeholder-text-color: $muted; }
 QPushButton#round, QPushButton#tools, QPushButton#send { border-radius: 6px; }
-QPushButton#tools, QPushButton#read { padding: 0 6px; font-size: 12px; color: #bdbcb6; }
-QPushButton#read:checked, QPushButton#tools:checked { color: #79baff; background: #142031; }
-QPushButton#read:checked:hover, QPushButton#tools:checked:hover { background: #1b314b; }
-QPushButton#send { background: #306aac; }
-QPushButton#send:hover { background: #377ac4; }
+QPushButton#tools, QPushButton#read { padding: 0 6px; font-size: 12px; color: $secondary; }
+QPushButton#read:checked, QPushButton#tools:checked { color: $accent; background: $tint; }
+QPushButton#read:checked:hover, QPushButton#tools:checked:hover { background: $tint_hover; }
+QPushButton#send { background: $primary; }
+QPushButton#send:hover { background: $primary_hover; }
 QPushButton#send:disabled { background: transparent; }
-QPushButton#suggestion { border: 1px solid #363634; border-radius: 9px;
-                        font-size: 13px; color: #c4c4bf; padding: 0 12px; }
-QTextBrowser { font-size: 15px; color: #d2d1c9; selection-background-color: #37608e; }
-QTextBrowser#user { background: #15202e; color: #69afff; border-radius: 10px; padding: 10px 14px; }
-QTextBrowser#thinking { color: #b6b6b6; font-size: 14px; padding-left: 13px;
-                        border-left: 2px solid #474747; }
-QPushButton#thoughts { color: #bdbdbd; padding: 3px 8px 3px 0; }
-QPushButton#thoughts:hover { color: #fafafa; }
+QPushButton#suggestion { border: 1px solid $border; border-radius: 9px;
+                        font-size: 13px; color: $secondary; padding: 0 12px; }
+QTextBrowser { font-size: 15px; color: $text; }
+QTextBrowser#user { background: $bubble; color: $question; border-radius: 10px; padding: 10px 14px; }
+QTextBrowser#thinking { color: $secondary; font-size: 14px; padding-left: 13px;
+                        border-left: 2px solid $border; }
+QPushButton#thoughts { color: $secondary; padding: 3px 8px 3px 0; }
+QPushButton#thoughts:hover { color: $heading; }
 QScrollBar:vertical { width: 7px; background: transparent; }
-QScrollBar::handle:vertical { background: #515151; min-height: 28px; border-radius: 3px; }
+QScrollBar::handle:vertical { background: $scroll; min-height: 28px; border-radius: 3px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-QMenu, QToolTip { background: #2b2b2b; color: #eee; border: 1px solid #424242; padding: 6px; }
+QMenu, QToolTip { background: $menu; color: $heading; border: 1px solid $border; padding: 6px; }
 QMenu::item { padding: 7px 22px 7px 28px; border-radius: 6px; }
-QMenu::item:selected { background: #414141; }
+QMenu::item:selected { background: $selected; }
 """
-
-
-def button(name, hint, text="", style="round", size=20, color="#ececec"):
-    widget = QPushButton(icon(name, color), text)
-    widget.setObjectName(style)
-    widget.setIconSize(QSize(size, size))
-    widget.setCursor(Qt.CursorShape.PointingHandCursor)
-    widget.setToolTip(hint)
-    widget.setAccessibleName(hint)
-    if not text:
-        widget.setFixedSize(29, 29)
-    else:
-        widget.setFixedHeight(34 if style == "nav" else 32)
-    return widget
 
 
 def label(text, style):
@@ -215,8 +203,10 @@ class Message(QTextBrowser):
 
     source_requested = pyqtSignal(object)
 
-    def __init__(self, parent, role, text):
+    def __init__(self, parent, role, text, theme):
         super().__init__(parent)
+        self.theme = theme
+        self.code_blocks = []
         self.setObjectName(role)
         self.ensurePolished()
         self.setOpenLinks(False)
@@ -251,6 +241,7 @@ class Message(QTextBrowser):
     def _format_blocks(self):
         # По умолчанию Qt не переносит строки в блоках кода. Одна длинная
         # строка создавала горизонтальную прокрутку для всего ответа.
+        self.code_blocks.clear()
         cursor = QTextCursor(self.document())
         cursor.beginEditBlock()
         while True:
@@ -258,7 +249,8 @@ class Message(QTextBrowser):
             block.setNonBreakableLines(False)
             block.setLineHeight(120, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
             if block.hasProperty(QTextFormat.Property.BlockCodeFence):
-                block.setBackground(QColor("#1c1c1b"))
+                self.code_blocks.append(cursor.block())
+                block.setBackground(QColor(self.theme.colors["code"]))
                 block.setTextIndent(10)
                 block.setRightMargin(2)
                 block.setLineHeight(100, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
@@ -268,6 +260,14 @@ class Message(QTextBrowser):
             if not cursor.movePosition(QTextCursor.MoveOperation.NextBlock):
                 break
         cursor.endEditBlock()
+
+    def refresh_theme(self):
+        # Меняем только фон кода, не заменяя текст во время стриминга.
+        code = QTextBlockFormat()
+        code.setBackground(QColor(self.theme.colors["code"]))
+        for block in self.code_blocks:
+            if block.isValid():
+                QTextCursor(block).mergeBlockFormat(code)
 
     def loadResource(self, kind, url):
         # Ответ модели не должен подгружать изображения или локальные файлы.
@@ -295,13 +295,13 @@ class Answer(QWidget):
     def add_delta(self, kind, text):
         if kind == "thinking":
             if self.thoughts is None:
-                self.thoughts = Message(self, "thinking", "")
-                toggle = button("down", "Показать или скрыть рассуждения", "Рассуждения", "thoughts", 14, "#aaa")
+                self.thoughts = Message(self, "thinking", "", self.view.theme)
+                toggle = self.view.button("down", "Показать или скрыть рассуждения", "Рассуждения", "thoughts", 14, "muted")
                 toggle.setCheckable(True)
                 toggle.setChecked(True)
                 toggle.setFixedHeight(29)
                 toggle.toggled.connect(self.thoughts.setVisible)
-                toggle.toggled.connect(lambda opened: toggle.setIcon(icon("down" if opened else "right", "#aaa")))
+                toggle.toggled.connect(lambda opened: self.view.theme.bind(toggle, "down" if opened else "right", "muted"))
                 self.column.insertWidget(0, toggle, alignment=Qt.AlignmentFlag.AlignLeft)
                 self.column.insertWidget(1, self.thoughts)
             self.thoughts.add_delta(text)
@@ -311,7 +311,7 @@ class Answer(QWidget):
                 self.body.hide()
         elif kind == "content":
             if self.body is None:
-                self.body = Message(self, "assistant", "")
+                self.body = Message(self, "assistant", "", self.view.theme)
                 self.body.source_requested.connect(self.view.source_requested.emit)
                 self.column.addWidget(self.body)
             self.body.show()
@@ -325,18 +325,18 @@ class Answer(QWidget):
         if not text:
             return
         if self.body is None:
-            self.body = Message(self, role, text)
+            self.body = Message(self, role, text, self.view.theme)
             self.body.source_requested.connect(self.view.source_requested.emit)
             self.column.addWidget(self.body)
         else:
             self.body.render_text(text)
             self.body.show()
         controls = layout(row=True, gap=1)
-        copy = button("copy", "Скопировать ответ", size=16, color="#aaa")
+        copy = self.view.button("copy", "Скопировать ответ", size=16, role="muted")
         copy.clicked.connect(lambda: self.view._copy(copy, text))
         controls.addWidget(copy)
         if role == "assistant":
-            self.speaker = button("speaker", "Озвучить ответ", size=19, color="#bbb")
+            self.speaker = self.view.button("speaker", "Озвучить ответ", size=19, role="secondary")
             self.speaker.clicked.connect(lambda: self.view.speech_requested.emit(self, self.body.toPlainText()))
             controls.addWidget(self.speaker)
         controls.addStretch()
@@ -346,7 +346,7 @@ class Answer(QWidget):
         hint = "Остановить озвучку" if playing else "Озвучить ответ"
         self.speaker.setToolTip(hint)
         self.speaker.setAccessibleName(hint)
-        self.speaker.setIcon(icon("stop", "#ff8787") if playing else icon("speaker", "#bbb"))
+        self.view.theme.bind(self.speaker, "stop" if playing else "speaker", "danger" if playing else "secondary")
 
 
 class ChatView(QWidget):
@@ -361,7 +361,10 @@ class ChatView(QWidget):
         super().__init__()
         self.setObjectName("chat")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        self.setStyleSheet(STYLE)
+        self.settings = QSettings("Jarvis", "Jarvis")
+        light = self.settings.value("ui/theme", "dark") == "light"
+        self.theme = Theme(icon, light)
+        self.setStyleSheet(self.theme.style(STYLE))
         self.setWindowIcon(icon("logo"))
         self._collapsed = None
         self._empty = True
@@ -373,7 +376,7 @@ class ChatView(QWidget):
         self.sidebar = QFrame()
         self.sidebar.setObjectName("sidebar")
         self.sidebar.setFixedWidth(235)
-        self._build_sidebar(user_name)
+        self._build_sidebar(user_name, light)
         window.addWidget(self.sidebar)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setHandleWidth(9)
@@ -385,7 +388,7 @@ class ChatView(QWidget):
         self.chat_column.setMinimumWidth(340)
         self.splitter.addWidget(self.chat_column)
         main = layout(self.chat_column)
-        self.web = BrowserPane(icon)
+        self.web = BrowserPane(self.theme)
         self.splitter.addWidget(self.web)
         self.web.reveal.connect(self.reveal_browser)
         self.web.minimize.connect(self.minimize_browser)
@@ -403,7 +406,8 @@ class ChatView(QWidget):
         self.prompt_area = QWidget()
         self.prompt_area.setMaximumWidth(792)
         self._build_composer()
-        self.preview = BrowserPreview(self.chat_column, self.prompt_area, icon)
+        self.preview = BrowserPreview(self.chat_column, self.prompt_area, self.theme)
+        self.preview.setStyleSheet(self.theme.style(self.preview.STYLE))
         self.preview.restore.connect(self.reveal_browser)
         self.preview.dismiss.connect(self.web.dismiss)
         self.prompt_area.installEventFilter(self)
@@ -430,17 +434,51 @@ class ChatView(QWidget):
         self.set_empty(True)
         self._update_controls()
 
-    def _build_sidebar(self, user_name):
+    def button(self, name, hint, text="", style="round", size=20, role="icon"):
+        widget = QPushButton(text)
+        if style == "send":
+            widget.setIcon(icon(name, "#ffffff", "#858582"))
+        else:
+            self.theme.bind(widget, name, role)
+        widget.setObjectName(style)
+        widget.setIconSize(QSize(size, size))
+        widget.setCursor(Qt.CursorShape.PointingHandCursor)
+        widget.setToolTip(hint)
+        widget.setAccessibleName(hint)
+        if not text:
+            widget.setFixedSize(29, 29)
+        else:
+            widget.setFixedHeight(34 if style == "nav" else 32)
+        return widget
+
+    def _change_theme(self, light):
+        self.theme.set_light(light)
+        self.setStyleSheet(self.theme.style(STYLE))
+        self.browser_panel.setStyleSheet(self.theme.style(self.browser_panel.STYLE))
+        self.preview.setStyleSheet(self.theme.style(self.preview.STYLE))
+        self.web.refresh_theme()
+        self.theme.refresh_icons(self)
+        self.set_status(self.status.full_text, self._ready)
+        for i in range(self.history.count()):
+            self.history.item(i).setIcon(self.theme.icon("chat", "muted"))
+        for message in self.transcript.findChildren(Message):
+            message.refresh_theme()
+        self.settings.setValue("ui/theme", "light" if light else "dark")
+        self.settings.sync()
+        if self.settings.status() != QSettings.Status.NoError:
+            self.warn("Тема изменена, но сохранить её для следующего запуска не удалось.")
+
+    def _build_sidebar(self, user_name, light):
         column = layout(self.sidebar, margins=(8, 10, 8, 0), gap=1)
         top = layout(row=True, margins=(8, 0, 0, 10))
         logo = QLabel()
-        logo.setPixmap(icon("logo", "#d0cfc8").pixmap(23, 23))
-        self.collapse = button("panel", "Свернуть панель", color="#b4b4b4")
+        self.theme.bind(logo, "logo", "text", 23)
+        self.collapse = self.button("panel", "Свернуть панель", role="secondary")
         top.addWidget(logo)
         top.addStretch()
         top.addWidget(self.collapse)
         column.addLayout(top)
-        self.new_chat = button("plus", "Новый чат (Ctrl+N)", "  Новый чат", "nav", 16)
+        self.new_chat = self.button("plus", "Новый чат (Ctrl+N)", "  Новый чат", "nav", 16)
         column.addWidget(self.new_chat)
         self.search = QLineEdit()
         self.search.setFixedHeight(34)
@@ -448,12 +486,12 @@ class ChatView(QWidget):
         self.search.setToolTip("Поиск по чатам (Ctrl+K)")
         self.search.setClearButtonEnabled(True)
         magnifier = QLabel(self.search)
-        magnifier.setPixmap(icon("search").pixmap(16, 16))
+        self.theme.bind(magnifier, "search", "icon", 16)
         magnifier.move(9, 9)
         magnifier.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         column.addWidget(self.search)
-        self.files = button("folder", "Открыть папку workspace", "  Рабочая папка", "nav", 16)
-        self.memory = button("memory", "Показать память JARVIS", "  Память", "nav", 16)
+        self.files = self.button("folder", "Открыть папку workspace", "  Рабочая папка", "nav", 16)
+        self.memory = self.button("memory", "Показать память JARVIS", "  Память", "nav", 16)
         column.addWidget(self.files)
         column.addWidget(self.memory)
         self.section = label("Недавние", "section")
@@ -475,10 +513,14 @@ class ChatView(QWidget):
         name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         name.setToolTip(user_name)
         bottom.addWidget(name, 1)
-        self.options = button("more", "Настройки чата")
+        self.options = self.button("more", "Настройки чата")
         bottom.addWidget(self.options)
         column.addWidget(profile)
         menu = QMenu(self)
+        self.light_theme = menu.addAction("Светлая тема")
+        self.light_theme.setCheckable(True)
+        self.light_theme.setChecked(light)
+        self.light_theme.toggled.connect(self._change_theme)
         self.show_hints = menu.addAction("Быстрые подсказки")
         self.show_hints.setCheckable(True)
         self.show_hints.setChecked(True)
@@ -487,14 +529,14 @@ class ChatView(QWidget):
 
     def _build_header(self, main):
         header = layout(row=True, gap=7, margins=(28, 10, 24, 9))
-        self.expand = button("panel", "Показать панель", size=17)
+        self.expand = self.button("panel", "Показать панель", size=17)
         header.addWidget(self.expand)
         self.brand = label("JARVIS", "brand")
         header.addWidget(self.brand)
         header.addWidget(label("/", "title"))
         self.title = ElidedLabel("title", "Новый чат")
         header.addWidget(self.title, 1)
-        self.browser = button("globe", "Показать или скрыть браузер (Ctrl+Shift+B)", " Браузер", "tools", 16)
+        self.browser = self.button("globe", "Показать или скрыть браузер (Ctrl+Shift+B)", " Браузер", "tools", 16)
         self.browser.setCheckable(True)
         header.addWidget(self.browser)
         main.addLayout(header)
@@ -521,28 +563,29 @@ class ChatView(QWidget):
     def _build_composer(self):
         outer = layout(self.prompt_area, gap=4, margins=(28, 13, 28, 7))
         self.browser_panel = BrowserPanel()
+        self.browser_panel.setStyleSheet(self.theme.style(self.browser_panel.STYLE))
         outer.addWidget(self.browser_panel)
         self.composer = QFrame()
         self.composer.setObjectName("composer")
         field = layout(self.composer, row=True, gap=6, margins=(12, 6, 6, 6))
         self.line = PromptEdit()
         field.addWidget(self.line, 1)
-        self.send = button("enter", "Отправить (Enter)", style="send", size=17)
-        self.stop_response = button("stop", "Остановить ответ (Esc)", style="send", size=18)
+        self.send = self.button("enter", "Отправить (Enter)", style="send", size=17)
+        self.stop_response = self.button("stop", "Остановить ответ (Esc)", style="send", size=18)
         self.set_generating(False)
         QShortcut("Esc", self, activated=self.stop_response.click)
         field.addWidget(self.send)
         field.addWidget(self.stop_response)
         outer.addWidget(self.composer)
         actions = layout(row=True, gap=2)
-        self.attach = button("plus", "Выбрать изображение из рабочей папки", size=17)
-        self.mic = button("mic", "Диктовать", size=16)
-        self.tools = button("tune", "Инструменты JARVIS", " Инструменты", "tools", 15)
-        self.read_tab = button("globe", "Запрашивать доступ к активной вкладке перед каждым ответом",
+        self.attach = self.button("plus", "Выбрать изображение из рабочей папки", size=17)
+        self.mic = self.button("mic", "Диктовать", size=16)
+        self.tools = self.button("tune", "Инструменты JARVIS", " Инструменты", "tools", 15)
+        self.read_tab = self.button("globe", "Запрашивать доступ к активной вкладке перед каждым ответом",
                                " Читать вкладку", "read", 14)
         self.read_tab.setCheckable(True)
-        self.read_tab.toggled.connect(lambda checked: self.read_tab.setIcon(
-            icon("check", "#79baff") if checked else icon("globe", "#bdbcb6")))
+        self.read_tab.toggled.connect(lambda checked: self.theme.bind(
+            self.read_tab, "check" if checked else "globe", "accent" if checked else "secondary"))
         for control in (self.attach, self.mic, self.tools, self.read_tab):
             control.setFixedHeight(26)
             actions.addWidget(control)
@@ -563,13 +606,13 @@ class ChatView(QWidget):
         choices.addStretch()
         self.tool_menu = QMenu(self)
         self.tools.clicked.connect(lambda: self._popup(self.tool_menu, self.tools))
-        for name, color, title, prompt in SUGGESTIONS:
-            choice = button(name, prompt.strip(), " " + title, "suggestion", 17, color)
+        for name, role, title, prompt in SUGGESTIONS:
+            choice = self.button(name, prompt.strip(), " " + title, "suggestion", 17, role)
             choice.clicked.connect(lambda _, p=prompt: self.insert_prompt(p))
             choices.addWidget(choice)
-            self.tool_menu.addAction(icon(name, color), title).triggered.connect(
-                lambda _, p=prompt: self.insert_prompt(p)
-            )
+            action = self.tool_menu.addAction(title)
+            self.theme.bind(action, name, role)
+            action.triggered.connect(lambda _, p=prompt: self.insert_prompt(p))
         choices.addStretch()
         for title, prompt in (("Создать презентацию", "Создай презентацию на тему "),
                               ("Создать таблицу", "Создай таблицу Excel с ")):
@@ -674,7 +717,7 @@ class ChatView(QWidget):
         self.workspace.setContentsMargins(gap if expanded else 0, gap, gap, gap)
         self.web.set_expanded(expanded)
         self.browser.setChecked(browsing)
-        self.browser.setIcon(icon("globe", "#79baff" if browsing else "#c5c4bc"))
+        self.theme.bind(self.browser, "globe", "accent" if browsing else "secondary")
         self.read_tab.setVisible(browsing or not self.preview.isHidden())
         self.footnote.setVisible(not browsing and self.preview.isHidden())
         collapsed = self._collapsed
@@ -709,12 +752,13 @@ class ChatView(QWidget):
 
     def set_status(self, text, ready=False):
         self.status.set_full_text(text)
-        color = "#509fff" if ready else "#e2ad62"
+        self._ready = ready
+        color = self.theme.colors["ready" if ready else "busy"]
         self.dot.setStyleSheet(f"background: {color}; border-radius: 3px;")
 
     def set_busy(self, busy, recording=False):
         self._busy, self._recording = busy, recording
-        self.mic.setIcon(icon("stop", "#ff8787") if recording else icon("mic"))
+        self.theme.bind(self.mic, "stop" if recording else "mic", "danger" if recording else "icon")
         self.mic.setToolTip("Завершить запись" if recording else "Диктовать")
         self._update_controls()
         if not busy and not recording:
@@ -734,7 +778,7 @@ class ChatView(QWidget):
         self.history.clear()
         query = self.search.text().casefold().strip()
         for key, title in chats:
-            item = QListWidgetItem(icon("chat", "#888781"), title, self.history)
+            item = QListWidgetItem(self.theme.icon("chat", "muted"), title, self.history)
             item.setData(Qt.ItemDataRole.UserRole, key)
             item.setToolTip(title)
             if key == current:
@@ -802,7 +846,7 @@ class ChatView(QWidget):
             line = QWidget(self.transcript)
             line.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
             row = layout(line, row=True)
-            message = Message(line, role, text)
+            message = Message(line, role, text, self.theme)
             width = max(message.fontMetrics().horizontalAdvance(s) for s in text.split("\n"))
             message.setMaximumWidth(width + 39)
             row.addWidget(message, 6)
@@ -830,14 +874,14 @@ class ChatView(QWidget):
         group = QWidget(self.transcript)
         group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         column = layout(group, gap=4)
-        toggle = button("right", "Показать или скрыть шаги браузера",
-                        f" Шаги браузера · {len(steps.splitlines())}", "thoughts", 14, "#aaa")
+        toggle = self.button("right", "Показать или скрыть шаги браузера",
+                        f" Шаги браузера · {len(steps.splitlines())}", "thoughts", 14, "muted")
         toggle.setCheckable(True)
         details = label(steps, "note")
         details.setWordWrap(True)
         details.hide()
         toggle.toggled.connect(details.setVisible)
-        toggle.toggled.connect(lambda opened: toggle.setIcon(icon("down" if opened else "right", "#aaa")))
+        toggle.toggled.connect(lambda opened: self.theme.bind(toggle, "down" if opened else "right", "muted"))
         column.addWidget(toggle, alignment=Qt.AlignmentFlag.AlignLeft)
         column.addWidget(details)
         index = self.messages.indexOf(self.streaming) if self.streaming else -1
@@ -876,10 +920,10 @@ class ChatView(QWidget):
 
     def _copy(self, copy, text):
         QApplication.clipboard().setText(text)
-        copy.setIcon(icon("check", "#70dcb0"))
+        self.theme.bind(copy, "check", "success")
         timer = QTimer(copy)
         timer.setSingleShot(True)
-        timer.timeout.connect(lambda: copy.setIcon(icon("copy", "#aaa")))
+        timer.timeout.connect(lambda: self.theme.bind(copy, "copy", "muted"))
         timer.timeout.connect(timer.deleteLater)
         timer.start(1300)
 

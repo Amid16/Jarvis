@@ -7,25 +7,26 @@ from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushBu
 class BrowserPanel(QFrame):
     response = pyqtSignal(str, int)
 
+    STYLE = """
+    QFrame#browserPanel { background: $sidebar; border: 1px solid $border; border-radius: 10px; }
+    QLabel#browserTitle { color: $heading; font-size: 13px; font-weight: 600; }
+    QLabel#browserStep { color: $secondary; font-size: 13px; }
+    QPlainTextEdit { background: $canvas; padding: 5px; border-radius: 6px; font-size: 13px; }
+    QPlainTextEdit#question { background: transparent; padding: 0; color: $text; }
+    QPushButton { background: $hover; padding: 6px 9px; font-size: 12px; }
+    QPushButton:hover { background: $selected; }
+    QPushButton#allow { background: $primary; color: white; font-weight: 600; }
+    QPushButton#allow:hover { background: $primary_hover; }
+    QPushButton#stop { color: $danger; }
+    QPushButton#journal { background: transparent; color: $muted; }
+    QPushButton#journal:hover { color: $heading; }
+    """
+
     def __init__(self):
         super().__init__()
         self.ticket = 0
         self.running = False
         self.setObjectName("browserPanel")
-        self.setStyleSheet("""
-            QFrame#browserPanel { background: #191918; border: 1px solid #353533; border-radius: 10px; }
-            QLabel#browserTitle { color: #eeede6; font-size: 13px; font-weight: 600; }
-            QLabel#browserStep { color: #c7c6bf; font-size: 13px; }
-            QPlainTextEdit { background: #101010; padding: 5px; border-radius: 6px; font-size: 13px; }
-            QPlainTextEdit#question { background: transparent; padding: 0; color: #d7d6cf; }
-            QPushButton { background: #2e2e2c; padding: 6px 9px; font-size: 12px; }
-            QPushButton:hover { background: #41413f; }
-            QPushButton#allow { background: #2764a5; color: white; font-weight: 600; }
-            QPushButton#allow:hover { background: #377ac4; }
-            QPushButton#stop { color: #ffaaa7; }
-            QPushButton#journal { background: transparent; color: #a7a69f; }
-            QPushButton#journal:hover { color: white; }
-        """)
         box = QVBoxLayout(self)
         box.setContentsMargins(12, 9, 12, 11)
         box.setSpacing(6)

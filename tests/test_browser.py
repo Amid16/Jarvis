@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import QApplication
 from PyQt6.QtTest import QTest
 from UI.browser_view import BrowserPane, QWebEngineView, address_url
 from UI.ui import icon
+from UI.theme import Theme
 
 
 def step(action, **args):
@@ -136,7 +137,7 @@ class ChromiumTest(unittest.TestCase):
             lambda page, url, kind, main: url.scheme() == "data" or accept(page, url, kind, main)))
         self.events = []
         self.gate = BrowserGate(self.report)
-        self.pane = BrowserPane(icon)
+        self.pane = BrowserPane(Theme(icon))
         self.pane.gate = self.gate
         self.pane.resize(750, 760)
         self.pane.reveal.connect(self.pane.show)
