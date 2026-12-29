@@ -1,10 +1,12 @@
 """Проверки окна без реальных запросов к Ollama, микрофона и базы пользователя."""
 
 import os
+import sqlite3
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -74,7 +76,7 @@ class ChatTest(unittest.TestCase):
             bar.setValue(0)
             previous = bar.maximum()
             self.view.older_button.click()
-            self.wait_for(lambda: bar.maximum() > previous)
+            self.wait_for(lambda previous=previous: bar.maximum() > previous)
             QTest.qWait(40)
             self.assertEqual(bar.maximum() - bar.value(), previous)
             self.assertEqual(len(self.view._earlier), remaining)
@@ -148,7 +150,7 @@ class ChatTest(unittest.TestCase):
         widgets = (view.web, panel, view.preview)
         styles = [widget.styleSheet() for widget in widgets]
         view.light_theme.trigger()
-        for widget, old_style in zip(widgets, styles):
+        for widget, old_style in zip(widgets, styles, strict=True):
             self.assertNotEqual(widget.styleSheet(), old_style)
         self.assertIs(view.web.active(), current)
         self.assertEqual(view.web.address.text(), "https://library.test/books")
@@ -200,7 +202,7 @@ class ChatTest(unittest.TestCase):
         # Ответ на запрос списка чатов может прийти уже после первой реплики.
         self.view.show_history([], 0)
         for label in (self.view.status, self.view.title):
-            self.wait_for(lambda: label.text().endswith("…"))
+            self.wait_for(lambda label=label: label.text().endswith("…"))
             self.assertLessEqual(label.fontMetrics().horizontalAdvance(label.text()), label.width())
             self.assertGreater(len(label.toolTip()), len(label.text()))
 
@@ -329,7 +331,7 @@ class ChatTest(unittest.TestCase):
                 done = []
                 web.active().loadFinished.connect(done.append)
                 web.active().setHtml(f"<h1>Library {index}</h1>", QUrl("https://library.test/"))
-                self.wait_for(lambda: done)
+                self.wait_for(lambda done=done: done)
                 self.view.line.setPlainText(question)
                 self.view.send.click()
                 self.wait_for(panel.allow.isVisible, 800)
@@ -455,6 +457,23 @@ class ChatTest(unittest.TestCase):
         self.wait_for(self.view.line.isEnabled)
         self.assertFalse(panel.running)
         self.assertEqual(self.view.findChild(Message, "assistant").toPlainText(), "Готово")
+
+    def test_close_with_disconnected_microphone_still_closes_databases(self):
+        with patch.dict(sys.modules, {"sounddevice": Mock(), "faster_whisper": Mock()}):
+            from voice.stt import SpeechToText
+        recorder = SpeechToText.__new__(SpeechToText)
+        stream = recorder._stream = Mock()
+        recorder._frames = [b"test"]
+        stream.stop.side_effect = OSError("Микрофон отключён")
+        core = self.window.worker.jarvis
+        core._stt = recorder
+        self.close_window()
+        stream.close.assert_called_once_with()
+        self.assertFalse(recorder.recording)
+        self.assertEqual(recorder._frames, [])
+        for db in (core.history.db, core.memory.database.connection):
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute("SELECT 1")
 
     def test_close_wakes_browser_wait(self):
         gate = self.window.worker.gate

@@ -58,6 +58,23 @@ class MemoryFlowTest(unittest.TestCase):
         reply = self.core.handle_message(text)
         self.assertEqual(reply.kind, "chat", reply.text)
 
+    def test_invalid_reply_does_not_break_next_question_or_memory_counter(self):
+        self.exchange("Начало")
+        for invalid in ("", "  ", None, ["текст"]):
+            self.responses.append(answer(invalid))
+            reply = self.core.handle_message("Сбой")
+            self.assertEqual(reply.kind, "error")
+            self.assertIn("не вернула текст", reply.text)
+            self.assertFalse(self.core.analysis_pending)
+        self.exchange("Продолжение")
+        self.assertEqual(self.core._chat_turns, 2)
+        self.assertNotIn("Сбой", str(self.requests[-1][1]))
+        self.core.open_chat(self.core.chat_id)
+        self.exchange("Третий")
+        self.assertFalse(self.core.analysis_pending)
+        self.exchange("Четвёртый")
+        self.assertTrue(self.core.analysis_pending)
+
     def test_exact_four_turn_windows_without_automatic_lookup(self):
         self.memory.search.return_value = [(1, "Случайное воспоминание", "", 1.0)]
         for n in range(1, 10):

@@ -231,6 +231,18 @@ class StreamWindowTest(unittest.TestCase):
         self.assertEqual(core._chat_turns, 1)
         self.assertEqual(core.transcript[-1], ("assistant", "Привет, **мир**!"))
 
+    def test_done_without_answer_shows_error_and_allows_next_question(self):
+        self.server.parts = [{"message": {"thinking": "Начало"}}, {"message": {}, "done": True}]
+        self.send()
+        self.wait(self.view.line.isEnabled)
+        self.assertIn("не вернула текст", self.view.findChild(Message, "error").toPlainText())
+        self.assertEqual(self.window.worker.jarvis._chat_turns, 0)
+        self.server.parts = [{"message": {"content": "Готово"}, "done": True}]
+        self.send()
+        self.wait(self.view.line.isEnabled)
+        self.assertEqual(self.view.findChild(Message, "assistant").toPlainText(), "Готово")
+        self.assertEqual(self.window.worker.jarvis._chat_turns, 1)
+
     def test_escape_before_first_token(self):
         self.server.before_headers = True
         self.send()

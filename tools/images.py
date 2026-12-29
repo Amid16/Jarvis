@@ -137,7 +137,7 @@ def prepare_image(path: str):
             return buffer, fixed.width, fixed.height
 
     except OSError as error:
-        raise ValueError(f"Не удалось открыть картинку: {error}")
+        raise ValueError(f"Не удалось открыть картинку: {error}") from error
 
 
 def check_image_file(image: str):

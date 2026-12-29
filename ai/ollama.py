@@ -61,20 +61,60 @@ MAX_AGENT_ROUNDS = 5
 MAX_CHAT_TOOL_ROUNDS = 3
 MAX_BROWSER_STEPS = 10
 
-# Перезапись файла разрешена, только если об этом прямо сказано в задаче
-# (например, "перезапись существующего файла разрешена"). "Не" или "без"
-# перед словом отменяют разрешение. Проверяет это код, а не модель.
+# Разрешение проверяется до добавления истории и отдельно в задании агента.
 OVERWRITE_PERMISSION = re.compile(
-    r"(?<!не )(?<!без )перезапи[сш]", re.IGNORECASE
+    r"\b(?:перезапиши(?:те)?|перезаписывай(?:те)?|замени(?:те)? (?:этот |существующий )?файл)\b"
+    r"|\b(?:можно|разрешаю|разрешено|нужно|надо) перезапис(?:ать|ывать)\b"
+    r"|\b(?:разрешаю |разрешена )перезапись\b"
+    r"|\bперезапись(?: существующего)?(?: файла)? разрешена\b"
+    r"|^перезаписать\b"
 )
-OVERWRITE_DENIAL = re.compile(r"нельзя|запрещ|не разреш", re.IGNORECASE)
+OVERWRITE_DENIAL = re.compile(
+    r"\b(?:нет|нельзя|без перезаписи|запрещ\w*|не (?:надо|нуж\w*|следует|разреш\w*|"
+    r"перезап\w*|замен\w*|трога\w*|меня\w*))\b"
+)
 
 
-def overwrite_allowed(task: str) -> bool:
-    return bool(
-        OVERWRITE_PERMISSION.search(task)
-        and not OVERWRITE_DENIAL.search(task)
-    )
+def overwrite_allowed(task: str, previous: str = "") -> bool:
+    text = " ".join(task.casefold().split())
+    if "?" in text or OVERWRITE_DENIAL.search(text):
+        return False
+    if OVERWRITE_PERMISSION.search(text):
+        return True
+    # Короткое согласие действительно только сразу после вопроса о замене.
+    if text.rstrip(".!") in {"да", "да, замени", "замени", "разрешаю", "подтверждаю", "можно"}:
+        question = re.split(r"(?<=[.!?])\s+", previous.strip())[-1].casefold()
+        if not question.endswith("?") or OVERWRITE_DENIAL.search(question):
+            return False
+        return bool(
+            re.search(r"\bперезапи\w*\b", question)
+            or re.search(r"\bзамен\w*\b.*(?:\bфайл\w*\b|\.(?:py|docx|xlsx|pptx)\b)", question)
+            or question in {"заменить?", "заменить его?"}
+        )
+    return False
+
+
+def _valid_argument(value, schema):
+    """Проверяем типы, объявленные в tool_schemas, до вызова инструмента."""
+    kind = schema.get("type")
+    if "enum" in schema and value not in schema["enum"]:
+        return False
+    if kind == "string":
+        return isinstance(value, str)
+    if kind == "boolean":
+        return isinstance(value, bool)
+    if kind == "integer":
+        return type(value) is int
+    if kind == "number":
+        return type(value) in (int, float)
+    if kind == "array":
+        return isinstance(value, list) and all(_valid_argument(item, schema["items"]) for item in value)
+    if kind == "object":
+        fields = schema["properties"]
+        return isinstance(value, dict) and all(
+            _valid_argument(item, fields[key]) for key, item in value.items() if key in fields
+        )
+    return kind is None
 
 
 class OllamaProvider(AIProvider):
@@ -91,6 +131,7 @@ class OllamaProvider(AIProvider):
     def chat(
         self, messages: list[dict], *, actions: ActionContext | None = None,
         search_memory: Callable[[str], list[str]] | None = None,
+        allow_overwrite: bool = False,
     ) -> str:
         """Чат ищет в сети и памяти, в режиме окна также управляет браузером."""
         actions = actions or ActionContext()
@@ -162,7 +203,7 @@ class OllamaProvider(AIProvider):
                 elif name == "web_search" or (name == "search_memory" and search_memory is not None):
                     content = self._chat_search(name, arguments, searches[name], search_memory)
                 elif name == "run_agent":
-                    content = self._delegate(call, actions)
+                    content = self._delegate(call, actions, allow_overwrite=allow_overwrite)
                 else:
                     content = f"Неизвестный инструмент: {name}"
                 working_messages.append({
@@ -230,7 +271,7 @@ class OllamaProvider(AIProvider):
         cache[key] = result
         return result
 
-    def _delegate(self, call: dict, actions: ActionContext) -> str:
+    def _delegate(self, call: dict, actions: ActionContext, *, allow_overwrite=False) -> str:
         arguments = call["function"].get("arguments", {})
         task = arguments.get("task") if isinstance(arguments, dict) else None
         if not isinstance(task, str) or not task.strip():
@@ -245,7 +286,9 @@ class OllamaProvider(AIProvider):
         emit("status", "agent")
 
         try:
-            report = self._run_agent(task, actions)
+            report = self._run_agent(
+                task, actions, allow_overwrite=allow_overwrite and overwrite_allowed(task)
+            )
         except GenerationStopped:
             raise
         except Exception as error:
@@ -259,7 +302,7 @@ class OllamaProvider(AIProvider):
 
         return report
 
-    def _run_agent(self, task: str, actions: ActionContext) -> str:
+    def _run_agent(self, task: str, actions: ActionContext, *, allow_overwrite=False) -> str:
         """Агент получает задачу и краткую сводку действий этого чата."""
         now = datetime.now().strftime("%d.%m.%Y, %H:%M")
 
@@ -274,8 +317,6 @@ class OllamaProvider(AIProvider):
             {"role": "user", "content": actions.with_history(task)}
         ]
 
-        # Предыдущие действия не дают права повторной перезаписи.
-        allow_overwrite = overwrite_allowed(task)
         tool_log = []
 
         for _ in range(MAX_AGENT_ROUNDS):
@@ -364,7 +405,8 @@ class OllamaProvider(AIProvider):
 
         params = TOOL_PARAMS[name]
         for field in params.get("required", ()):
-            if arguments.get(field) in (None, ""):
+            value = arguments.get(field)
+            if value is None or (isinstance(value, str) and not value.strip()):
                 return f"Не задан обязательный параметр {field}."
         # Передаём только объявленные параметры. Строка "false" не даёт разрешения.
         arguments = {
@@ -372,8 +414,11 @@ class OllamaProvider(AIProvider):
             if key in params["properties"] and value is not None
         }
         for key, value in arguments.items():
-            if params["properties"][key]["type"] == "boolean" and not isinstance(value, bool):
-                return f"Параметр {key} принимает true или false без кавычек."
+            schema = params["properties"][key]
+            if not _valid_argument(value, schema):
+                if schema["type"] == "boolean":
+                    return f"Параметр {key} принимает true или false без кавычек."
+                return f"Проверь параметр {key}. Ожидается {schema['type']} по схеме инструмента."
 
         if arguments.get("overwrite") and not allow_overwrite:
             emit(

@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from ai.action_context import ActionContext
-from ai.ollama import OllamaProvider
+from ai.ollama import OllamaProvider, overwrite_allowed
 from ai.prompts.loader import load_prompt
 from ai.stream import GenerationStopped
 from config import (
@@ -268,11 +268,15 @@ class Jarvis:
             request = f"Текущие дата и время: {now}.\n\nВопрос пользователя:\n{text}"
             messages[-1] = {"role": "user", "content": self.actions.with_history(request)}
             if isinstance(self.provider, OllamaProvider):
+                role, previous = self.transcript[-1] if self.transcript else ("", "")
                 answer = self.provider.chat(
-                    messages, actions=self.actions, search_memory=self._search_memory
+                    messages, actions=self.actions, search_memory=self._search_memory,
+                    allow_overwrite=overwrite_allowed(text, previous if role == "assistant" else ""),
                 )
             else:
                 answer = self.provider.chat(messages)
+            if not isinstance(answer, str) or not answer.strip():
+                raise ValueError("Модель не вернула текст ответа. Проверь результат перед повтором.")
         except GenerationStopped as stopped:
             self.conversation.messages.pop()
             return Reply(stopped.partial, kind="stopped")
@@ -537,13 +541,17 @@ class Jarvis:
             if self._analysis_due:
                 self.run_pending_analysis()
 
-            self.stop_speaking()
-            self.cancel_listening()
-
+            # Сбой отключённого микрофона не должен прервать сохранение памяти
+            # или выйти из слота завершения Qt необработанным исключением.
+            cleanup = [self.stop_speaking, self.cancel_listening]
             if self._memory_worker is not None:
-                self._memory_worker.shutdown(wait=True)
-            self.memory.close()
-            self.history.close()
+                cleanup.append(self._memory_worker.shutdown)
+            cleanup.extend((self.memory.close, self.history.close))
+            for close in cleanup:
+                try:
+                    close()
+                except Exception as error:
+                    emit("error", f"Ошибка при завершении работы: {error}", level="error")
             self._closed = True
 
     # ------------------------------------------------------------------

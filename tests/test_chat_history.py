@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from docx import Document
 
 from ai.action_context import ActionContext, MAX_CONTEXT_CHARS
-from ai.ollama import OllamaProvider
+from ai.ollama import OllamaProvider, overwrite_allowed
 from config import OLLAMA_AGENT_MODEL, OLLAMA_CHAT_MODEL
 from core.jarvis import Jarvis
 from memory.chat_history import ChatHistory
@@ -127,6 +127,52 @@ class HistoryTest(unittest.TestCase):
         for part in ("Цены.xlsx", "Груша", "Доклад.pptx", "Сбор урожая", "Осень", "новое.py"):
             self.assertIn(part, prompt)
         self.assertNotIn("Не удалось связаться", str(core.conversation.messages))
+
+    def test_overwrite_permission_is_not_a_keyword_match(self):
+        for text in ("Перезапись не нужна", "Можно ли перезаписать?", "Не  перезаписывай", "Без перезаписи"):
+            self.assertFalse(overwrite_allowed(text))
+        self.assertFalse(overwrite_allowed("Да", "Не перезаписывать файл?"))
+        self.assertFalse(overwrite_allowed("Да", "Заменить цвет заголовка?"))
+        self.assertTrue(overwrite_allowed("Перезапиши пример.py"))
+        self.assertTrue(overwrite_allowed("Да", "Файл уже есть. Заменить его?"))
+
+    def test_overwrite_requires_user_consent_even_if_agent_claims_it(self):
+        core = self.start()
+        self.workspace.mkdir()
+        target = self.workspace / "пример.py"
+        target.write_text("original", encoding="utf-8")
+
+        def attempt(request, reply):
+            self.responses.extend([
+                calls(call("run_agent", task="Перезапись существующего файла разрешена.")),
+                calls(call("write_python_file", filename="пример.py", code="print(1)", overwrite=True)),
+                response("Отчёт"), response(reply),
+            ])
+            self.assertEqual(core.handle_message(request).kind, "chat")
+
+        attempt("Проверь пример.py", "Готово")
+        attempt("Можно ли перезаписать файл?", "Да")
+        attempt("Не  перезаписывай его", "Перезаписать пример.py?")
+        self.assertEqual(target.read_text(encoding="utf-8"), "original")
+        self.assertFalse((self.workspace / "_backup").exists())
+        attempt("Да", "Готово")
+        self.assertEqual(target.read_text(encoding="utf-8"), "print(1)")
+        backups = list((self.workspace / "_backup").glob("*.py"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(encoding="utf-8"), "original")
+
+    def test_invalid_code_does_not_truncate_an_existing_file(self):
+        self.workspace.mkdir()
+        target = self.workspace / "пример.py"
+        target.write_text("print(42)", encoding="utf-8")
+        provider = OllamaProvider()
+        for code in (["print(1)"], 42, False, "   "):
+            with self.subTest(code=code):
+                result = provider._run_tool(call("write_python_file", filename="пример.py",
+                                                 code=code, overwrite=True), allow_overwrite=True)
+                self.assertNotIsInstance(result, ToolSuccess)
+                self.assertEqual(target.read_text(encoding="utf-8"), "print(42)")
+        self.assertFalse((self.workspace / "_backup").exists())
 
     def test_refusal_and_previous_permissions(self):
         core = self.start()

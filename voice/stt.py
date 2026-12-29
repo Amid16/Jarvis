@@ -65,13 +65,17 @@ class SpeechToText:
         stream, self._stream = self._stream, None
 
         if stream is not None:
-            stream.stop()
-            stream.close()
+            try:
+                stream.stop()
+            finally:
+                stream.close()
 
     def cancel(self):
         """Прекращает запись и выбрасывает записанное."""
-        self._close_stream()
-        self._frames = []
+        try:
+            self._close_stream()
+        finally:
+            self._frames = []
 
     def stop(self) -> str:
         """Заканчивает запись и возвращает распознанный текст."""

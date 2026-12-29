@@ -7,7 +7,7 @@ def cosine_similarity(vector_a, vector_b):
 
     dot_product = sum(
         a * b
-        for a, b in zip(vector_a, vector_b)
+        for a, b in zip(vector_a, vector_b, strict=True)
     )
 
     magnitude_a = math.sqrt(
