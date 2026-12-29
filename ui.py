@@ -294,6 +294,8 @@ class MainWindow(QMainWindow):
         self.view.set_busy(True)
         self.view.set_status("Думаю…")
         self.view.set_generating(True)
+        if self.view.read_tab.isChecked() and not self.view.preview.isHidden():
+            self.view.reveal_browser()
         self.view.append_message("user", text)
         self.send_requested.emit(text, self.view.web.isVisible() and self.view.read_tab.isChecked())
 
@@ -318,8 +320,6 @@ class MainWindow(QMainWindow):
 
     def on_reply(self, key, reply):
         self.current = key
-        if self.view.browser_panel.running:
-            self.view.browser_panel.update_step("idle", "Управляете вы. JARVIS больше не читает страницу.")
         self.view.finish_reply(reply.kind, reply.text)
         self.on_ready()
         self.refresh_history()
@@ -373,6 +373,9 @@ class MainWindow(QMainWindow):
         self.view.browser_panel.reset()
 
     def open_browser(self):
+        if not self.view.preview.isHidden():
+            self.view.reveal_browser()
+            return
         if not self.view.web.isHidden():
             self.hide_browser()
             return
@@ -385,6 +388,7 @@ class MainWindow(QMainWindow):
             self.on_ready()
             self.view.read_tab.setChecked(not error and self.view.web.isVisible())
             if error:
+                self.view.browser.setChecked(False)
                 self.view.browser_panel.update_step("idle", error)
             else:
                 self.view.browser_panel.reset()
@@ -393,6 +397,10 @@ class MainWindow(QMainWindow):
     def on_browser_event(self, kind, text, ticket):
         if self.closing or self.worker.gate.cancelled:
             return
+        if self.view.chat_column.isHidden():
+            self.view.toggle_maximize()
+        if not self.view.preview.isHidden():
+            self.view.reveal_browser()
         self.view.browser_panel.update_step(kind, text, ticket)
         self.view.set_status({"confirm": "Жду подтверждения", "manual": "Управляете вы",
                               "thinking": "Думаю…"}.get(kind, "Работаю в браузере…"))

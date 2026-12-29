@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QDialog, QPushButton, QTextBrowser
+from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QTextBrowser
 
 from UI.ui import ChatView, Message
 from UI.browser_view import QWebEngineView
@@ -113,6 +113,122 @@ class ChatTest(unittest.TestCase):
         self.wait_for(lambda: message.anchorAt(message.cursorRect(cursor).center()) == link)
         QTest.mouseClick(message.viewport(), Qt.MouseButton.LeftButton, pos=message.cursorRect(cursor).center())
         open_url.assert_called_once_with(QUrl(link))
+
+    def test_long_status_and_title_fit_their_actual_width(self):
+        self.window.resize(660, 510)
+        self.view.expand.click()
+        self.view.set_status("Жду подтверждения действия в браузере")
+        self.view.append_message("user", "Очень длинное название " * 10)
+        # Ответ на запрос списка чатов может прийти уже после первой реплики.
+        self.view.show_history([], 0)
+        for label in (self.view.status, self.view.title):
+            self.wait_for(lambda: label.text().endswith("…"))
+            self.assertLessEqual(label.fontMetrics().horizontalAdvance(label.text()), label.width())
+            self.assertGreater(len(label.toolTip()), len(label.text()))
+
+    @unittest.skipIf(QWebEngineView is None, "Нужен PyQt6-WebEngine")
+    def test_browser_shortcuts_preview_and_full_width(self):
+        view = self.view
+        self.window.resize(1200, 700)
+        modifiers = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
+        QTest.keyClick(view.line, Qt.Key.Key_B, modifiers)
+        self.wait_for(lambda: view.web.isVisible() and view.line.isEnabled())
+        web = view.web
+        first = web.active()
+        self.assertTrue(view.sidebar.isVisible())
+        self.assertTrue(web.tab_row.isHidden())
+        view.splitter.setSizes([420, 510])
+        sizes = view.splitter.sizes()
+        web.maximize_button.click()
+        self.wait_for(view.chat_column.isHidden)
+        self.assertFalse(view.sidebar.isVisible())
+        self.assertIs(web.active(), first)
+        web.maximize_button.click()
+        self.wait_for(view.chat_column.isVisible)
+        self.assertEqual(view.splitter.sizes(), sizes)
+
+        web.minimize_button.click()
+        self.wait_for(view.preview.isVisible)
+        self.assertTrue(web.isHidden())
+        self.assertTrue(view.read_tab.isChecked())
+        self.assertFalse(view.preview.picture.pixmap().isNull())
+        self.assertIs(view.preview.window(), self.window)
+        QTest.mouseClick(view.preview, Qt.MouseButton.LeftButton)
+        self.wait_for(web.isVisible)
+        self.assertTrue(view.preview.isHidden())
+        self.assertIs(web.active(), first)
+        self.assertEqual(view.splitter.sizes(), sizes)
+        QTest.keyClick(web.address, Qt.Key.Key_Backslash, Qt.KeyboardModifier.ControlModifier)
+        self.wait_for(web.isHidden)
+        self.assertTrue(view.chat_column.isVisible())
+        self.assertFalse(view.read_tab.isChecked())
+
+    @unittest.skipIf(QWebEngineView is None, "Нужен PyQt6-WebEngine")
+    def test_compact_browser_tab_and_zoom_menus(self):
+        self.view.browser.click()
+        self.wait_for(self.view.line.isEnabled)
+        web = self.view.web
+        first = web.active()
+
+        def choose(button, name):
+            button.click()
+            self.wait_for(web.menu.isVisible)
+            item = next(a for a in web.menu.actions() if a.text().startswith(name))
+            QTest.mouseClick(web.menu, Qt.MouseButton.LeftButton, pos=web.menu.actionGeometry(item).center())
+            self.wait_for(web.menu.isHidden)
+
+        choose(web.tab_list, "Новая вкладка\t")
+        self.assertTrue(web.tab_row.isVisible())
+        self.assertIsNot(first, web.active())
+        choose(web.more, "Увеличить")
+        self.assertAlmostEqual(web.active().zoomFactor(), 1.1)
+        choose(web.more, "Сбросить масштаб")
+        self.assertAlmostEqual(web.active().zoomFactor(), 1.0)
+        QTest.keyClick(web.address, Qt.Key.Key_Tab, Qt.KeyboardModifier.ControlModifier)
+        self.wait_for(lambda: web.active() is first)
+        choose(web.tab_list, "Закрыть вкладку")
+        self.assertTrue(web.tab_row.isHidden())
+        self.assertEqual(web.tabs.count(), 1)
+
+    @unittest.skipIf(QWebEngineView is None, "Нужен PyQt6-WebEngine")
+    def test_minimized_tab_reopens_before_permission_and_steps_are_inline(self):
+        view = self.view
+        panel = view.browser_panel
+        gate = self.window.worker.gate
+        view.browser.click()
+        self.wait_for(view.line.isEnabled)
+        tab = view.web.active()
+        view.web.minimize_button.click()
+        self.assertTrue(view.preview.isVisible())
+        seen = []
+
+        def chat(*args, **kwargs):
+            seen.append(self.window.worker.jarvis.provider.read_tab)
+            gate.wait("Разрешить доступ на время этого ответа?")
+            gate.report("active", "Читаю страницу · https://library.test", 0)
+            return "Готово"
+
+        self.chat.side_effect = chat
+        view.line.setPlainText("Что на странице?")
+        view.send.click()
+        self.wait_for(panel.allow.isVisible)
+        self.assertEqual(seen, [True])
+        self.assertIs(tab, view.web.active())
+        self.assertTrue(view.web.isVisible())
+        self.assertTrue(view.preview.isHidden())
+        self.assertFalse(view.web.maximize_button.isEnabled())
+        self.assertFalse(view.web.minimize_button.isEnabled())
+        panel.allow.click()
+        self.wait_for(view.line.isEnabled)
+        self.assertTrue(panel.isHidden())
+        self.assertEqual(view.messages.count(), 3)
+        steps = view.messages.itemAt(1).widget()
+        label = steps.findChild(QLabel)
+        self.assertTrue(label.isHidden())
+        steps.findChild(QPushButton).click()
+        self.wait_for(label.isVisible)
+        self.assertIn("library.test", label.text())
+        self.assertNotIn("Разрешить", label.text())
 
     @unittest.skipIf(QWebEngineView is None, "Нужен PyQt6-WebEngine")
     def test_real_browser_survives_separate_qt_slots(self):

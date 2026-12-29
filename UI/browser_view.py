@@ -3,10 +3,10 @@
 from concurrent.futures import Future, InvalidStateError, TimeoutError
 from urllib.parse import quote_plus
 
-from PyQt6.QtCore import QSize, Qt, QUrl, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QColor, QShortcut
+from PyQt6.QtCore import QRectF, QSize, Qt, QUrl, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QColor, QPainterPath, QRegion, QShortcut
 from PyQt6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton,
+    QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QProgressBar, QPushButton,
     QSizePolicy, QStackedWidget, QTabBar, QVBoxLayout, QWidget,
 )
 
@@ -25,26 +25,22 @@ from tools.browser_page import page_script
 INSTALL = "Для встроенного браузера установите python -m pip install -U PyQt6-WebEngine и перезапустите JARVIS."
 
 STYLE = """
-QFrame#web { background: #191919; }
-QFrame#webToolbar { background: #242424; }
-QLineEdit#location { padding: 0 11px; background: #151515; border: 1px solid #393939;
-                     border-radius: 15px; font-size: 13px; placeholder-text-color: #9c9c9c; }
-QLineEdit#location:focus { border-color: #559c87; }
-QPushButton#webAction { border-radius: 7px; color: #b7b7b7; font-size: 12px; }
-QPushButton#webAction:hover { background: #363636; }
-QTabBar::tab { background: transparent; padding: 7px 10px; margin-right: 3px;
-               border-top-left-radius: 9px; border-top-right-radius: 9px;
-               color: #aaa; font-size: 13px; }
-QTabBar::tab:selected { background: #242424; color: #fff; }
+QFrame#web { background: #20201f; border: 1px solid #343433; border-radius: 9px; }
+QLineEdit#location { padding: 0 6px; background: transparent; border: 1px solid transparent;
+                     border-radius: 6px; font-size: 13px; color: #d3d2cb; placeholder-text-color: #aaa9a1; }
+QLineEdit#location:hover { background: #2a2a29; }
+QLineEdit#location:focus { background: #131313; border-color: #4774a4; }
+QPushButton#webAction { border-radius: 5px; color: #adaca6; font-size: 12px; }
+QPushButton#webAction:hover, QPushButton#tabClose:hover { background: #393938; }
+QTabBar::tab { background: transparent; padding: 5px 8px; margin-right: 3px;
+               border-radius: 6px; color: #aaa; font-size: 12px; }
+QTabBar::tab:selected { background: #393938; color: #fff; }
 QTabBar::tab:!selected:hover { background: #2d2d2d; }
-QProgressBar { background: #333; border: none; }
-QProgressBar::chunk { background: #65cfad; }
-QLabel#webTitle { font-size: 22px; font-weight: 600; }
-QLabel#webHint { color: #aaa; font-size: 13px; }
-QPushButton#read { border-radius: 12px; padding: 5px 10px; font-size: 12px; color: #bbb; background: #303030; }
-QPushButton#read:checked { color: #acf0d6; background: #1c3c33; }
-QPushButton#read:hover { border: 1px solid #769389; }
-QPushButton#tabClose:hover { background: #454545; border-radius: 4px; }
+QProgressBar { background: #30302e; border: none; }
+QProgressBar::chunk { background: #509fff; }
+QLabel#webTitle { font-size: 19px; font-weight: 600; }
+QLabel#webHint { color: #aaa9a1; font-size: 13px; }
+QPushButton#tabClose { border-radius: 4px; }
 """
 
 
@@ -101,6 +97,8 @@ if QWebEngineView is not None:
 class BrowserPane(QFrame):
     reveal = pyqtSignal()
     dismiss = pyqtSignal()
+    minimize = pyqtSignal()
+    maximize = pyqtSignal()
     requested = pyqtSignal(str, object, object)
 
     def __init__(self, icon):
@@ -118,30 +116,49 @@ class BrowserPane(QFrame):
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(0)
 
-        def row(top=0, bottom=0, toolbar=False):
-            frame = QFrame()
-            if toolbar:
-                frame.setObjectName("webToolbar")
-            layout = QHBoxLayout(frame)
-            layout.setContentsMargins(9, top, 9, bottom)
-            layout.setSpacing(3)
-            box.addWidget(frame)
-            return layout
-
         def tool(layout, name, hint, callback):
             btn = QPushButton()
             btn.setObjectName("webAction")
             btn.setToolTip(hint)
             btn.setAccessibleName(hint)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setFixedSize(29, 29)
-            btn.setIcon(icon(name, "#d0d0d0"))
-            btn.setIconSize(QSize(17, 17))
+            btn.setFixedSize(26, 26)
+            btn.setIcon(icon(name, "#bdbcb6"))
+            btn.setIconSize(QSize(16, 16))
             btn.clicked.connect(callback)
             layout.addWidget(btn)
             return btn
 
-        top = row(9)
+        # В обычном режиме всё управление помещается в одну строку.
+        nav = QHBoxLayout()
+        nav.setSpacing(1)
+        nav.setContentsMargins(5, 4, 5, 4)
+        box.addLayout(nav)
+        self.tab_list = tool(nav, "globe", "Вкладки и новая вкладка", self._show_tabs)
+        self.tab_list.setText("⌄")
+        self.tab_list.setFixedWidth(40)
+        self.back = tool(nav, "back", "Назад", lambda: self.active().back())
+        self.forward = tool(nav, "forward", "Вперёд", lambda: self.active().forward())
+        self.address = QLineEdit()
+        self.address.setObjectName("location")
+        self.address.setAccessibleName("Адрес сайта или поиск")
+        self.address.setPlaceholderText("Адрес сайта или поиск")
+        self.address.setFixedHeight(28)
+        self.address.returnPressed.connect(self.navigate)
+        nav.addWidget(self.address, 1)
+        self.reload = tool(nav, "reload", "Обновить", self.refresh)
+        self.more = tool(nav, "more", "Параметры браузера", self._show_options)
+        self.minimize_button = tool(nav, "minus", "Свернуть в миниатюру", self.minimize.emit)
+        self.maximize_button = tool(nav, "maximize", "Развернуть", self.maximize.emit)
+        self.hide_button = tool(nav, "close", "Скрыть браузер и отключить чтение (Ctrl+\\)", self.dismiss.emit)
+        self.menu = QMenu(self)
+
+        self.tab_row = QWidget()
+        top = QHBoxLayout(self.tab_row)
+        top.setContentsMargins(6, 0, 6, 5)
+        top.setSpacing(3)
+        box.addWidget(self.tab_row)
+        self.tab_row.hide()
         self.tabs = QTabBar()
         self.tabs.setDocumentMode(True)
         self.tabs.setExpanding(False)
@@ -151,19 +168,6 @@ class BrowserPane(QFrame):
         self.tabs.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         top.addWidget(self.tabs, 1)
         self.add = tool(top, "plus", "Новая вкладка", self.add_blank)
-        self.hide_button = tool(top, "panelRight", "Скрыть браузер и отключить чтение", lambda: self.dismiss.emit())
-
-        nav = row(7, 7, True)
-        self.back = tool(nav, "back", "Назад", lambda: self.active().back())
-        self.forward = tool(nav, "forward", "Вперёд", lambda: self.active().forward())
-        self.reload = tool(nav, "reload", "Обновить", self.refresh)
-        self.address = QLineEdit()
-        self.address.setObjectName("location")
-        self.address.setPlaceholderText("Адрес сайта или поиск")
-        self.address.setClearButtonEnabled(True)
-        self.address.setFixedHeight(32)
-        self.address.returnPressed.connect(self.navigate)
-        nav.addWidget(self.address, 1)
         self.progress = QProgressBar()
         self.progress.setFixedHeight(2)
         self.progress.setTextVisible(False)
@@ -176,7 +180,7 @@ class BrowserPane(QFrame):
         welcome.setContentsMargins(16, 10, 16, 10)
         welcome.addStretch()
         globe = QLabel()
-        globe.setPixmap(icon("globe", "#7ed3b6").pixmap(46, 46))
+        globe.setPixmap(icon("globe", "#85857f").pixmap(35, 35))
         globe.setAlignment(Qt.AlignmentFlag.AlignCenter)
         welcome.addWidget(globe)
         for text, name in (("Новая вкладка", "webTitle"),
@@ -189,32 +193,63 @@ class BrowserPane(QFrame):
         welcome.addStretch()
         box.addWidget(self.welcome, 1)
 
-        bottom = row(5, 5)
-        self.read_tab = QPushButton("Читать вкладку")
-        self.read_tab.setObjectName("read")
-        self.read_tab.setCheckable(True)
-        self.read_tab.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.read_tab.setIconSize(QSize(14, 14))
-        self.read_tab.setIcon(icon("globe", "#bbb"))
-        self.read_tab.toggled.connect(lambda checked: self.read_tab.setIcon(
-            icon("check", "#acf0d6") if checked else icon("globe", "#bbb")))
-        self.read_tab.setToolTip("Запрашивать доступ к активной вкладке перед каждым ответом в этом чате")
-        bottom.addWidget(self.read_tab)
-        bottom.addStretch()
-        tool(bottom, "minus", "Уменьшить", lambda: self.zoom(-0.1))
-        self.scale = QPushButton("100%")
-        self.scale.setObjectName("webAction")
-        self.scale.setFixedSize(47, 28)
-        self.scale.setToolTip("Сбросить масштаб")
-        self.scale.clicked.connect(lambda: self.zoom(0))
-        bottom.addWidget(self.scale)
-        tool(bottom, "plus", "Увеличить", lambda: self.zoom(0.1))
         self.tabs.currentChanged.connect(self.select)
+        QShortcut("Ctrl+Tab", self, activated=self.next_tab)
         QShortcut("Ctrl+L", self, activated=self.focus_address)
         QShortcut("Ctrl+T", self, activated=self.add_blank)
         QShortcut("Ctrl+W", self, activated=lambda: self.close_tab(self.tabs.currentIndex()))
         self.icon = icon
         self.hide()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # WebEngine рисует собственную непрозрачную поверхность до краёв виджета.
+        shape = QPainterPath()
+        shape.addRoundedRect(QRectF(self.rect()), 9, 9)
+        self.setMask(QRegion(shape.toFillPolygon().toPolygon()))
+        self.back.setVisible(self.width() >= 410)
+        self.forward.setVisible(self.width() >= 410)
+        self.minimize_button.setVisible(self.width() >= 340)
+
+    def set_expanded(self, expanded):
+        self.maximize_button.setIcon(self.icon("restore" if expanded else "maximize", "#bdbcb6"))
+        hint = "Показать рядом с чатом" if expanded else "Развернуть"
+        self.maximize_button.setToolTip(hint)
+        self.maximize_button.setAccessibleName(hint)
+
+    def _show_tabs(self):
+        menu = self.menu
+        menu.clear()
+        for i in range(self.tabs.count()):
+            action = menu.addAction(self.tabs.tabIcon(i), self.tabs.tabText(i))
+            action.setCheckable(True)
+            action.setChecked(i == self.tabs.currentIndex())
+            action.triggered.connect(lambda _, index=i: self.tabs.setCurrentIndex(index))
+        menu.addSeparator()
+        menu.addAction(self.icon("plus"), "Новая вкладка\tCtrl+T", self.add_blank)
+        menu.addAction("Закрыть вкладку\tCtrl+W", lambda: self.close_tab(self.tabs.currentIndex()))
+        menu.popup(self.tab_list.mapToGlobal(self.tab_list.rect().bottomLeft()))
+
+    def _show_options(self):
+        menu = self.menu
+        menu.clear()
+        if self.back.isHidden():
+            for btn in (self.back, self.forward):
+                menu.addAction(btn.toolTip(), btn.click).setEnabled(btn.isEnabled())
+            menu.addSeparator()
+        menu.addAction(self.icon("plus"), "Новая вкладка\tCtrl+T", self.add_blank)
+        menu.addAction("Свернуть в миниатюру", self.minimize_button.click).setEnabled(self.minimize_button.isEnabled())
+        menu.addSeparator()
+        menu.addAction("Увеличить", lambda: self.zoom(0.1))
+        menu.addAction("Уменьшить", lambda: self.zoom(-0.1))
+        menu.addAction(f"Сбросить масштаб ({self.active().zoomFactor():.0%})", lambda: self.zoom(0))
+        point = self.more.rect().bottomRight()
+        point.setX(point.x() - menu.sizeHint().width())
+        menu.popup(self.more.mapToGlobal(point))
+
+    def next_tab(self):
+        if self.tabs.count():
+            self.tabs.setCurrentIndex((self.tabs.currentIndex() + 1) % self.tabs.count())
 
     def active(self):
         return self.stack.currentWidget()
@@ -254,6 +289,7 @@ class BrowserPane(QFrame):
         close.clicked.connect(lambda: self.close_tab(self.stack.indexOf(view)))
         self.tabs.setTabButton(index, QTabBar.ButtonPosition.RightSide, close)
         self.tabs.setCurrentIndex(index)
+        self.tab_row.setVisible(self.tabs.count() > 1)
         return view
 
     def add_blank(self):
@@ -266,7 +302,9 @@ class BrowserPane(QFrame):
         view = self.stack.widget(index)
         view.stop()
         self.stack.removeWidget(view)
+        self.menu.hide()
         self.tabs.removeTab(index)
+        self.tab_row.setVisible(self.tabs.count() > 1)
         view.deleteLater()
         if not self.stack.count():
             self.dismiss.emit()
@@ -303,7 +341,6 @@ class BrowserPane(QFrame):
         self.reload.setToolTip("Остановить загрузку" if loading else "Обновить")
         if not loading:
             self.progress.setValue(0)
-        self.scale.setText(f"{view.zoomFactor():.0%}")
 
     def focus_address(self):
         self.address.setFocus()
@@ -414,3 +451,107 @@ class BrowserPane(QFrame):
         if self.closing and not self.page_count and self.profile is not None:
             self.profile.deleteLater()
             self.profile = None
+
+
+class BrowserPreview(QFrame):
+    """Локальная миниатюра. Изображение не сохраняется и не попадает в чат."""
+
+    restore = pyqtSignal()
+    dismiss = pyqtSignal()
+
+    def __init__(self, parent, composer, icon):
+        super().__init__(parent)
+        self.composer = composer
+        self.setObjectName("preview")
+        self.setStyleSheet("""
+            QFrame#preview { background: #222221; border: 1px solid #474745; border-radius: 9px; }
+            QLabel { color: #cecdc7; font-size: 12px; }
+            QPushButton { border-radius: 5px; }
+            QPushButton:hover { background: #414140; }
+        """)
+        self.left = self.top = False
+        self.setFixedSize(220, 151)
+        box = QVBoxLayout(self)
+        box.setContentsMargins(5, 3, 5, 5)
+        box.setSpacing(2)
+        header = QHBoxLayout()
+        header.setSpacing(2)
+        self.title = QLabel()
+        self.title.setTextFormat(Qt.TextFormat.PlainText)
+        self.title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        header.addWidget(self.title, 1)
+        for name, hint, signal in (("maximize", "Восстановить браузер", self.restore),
+                                   ("close", "Скрыть браузер и отключить чтение", self.dismiss)):
+            button = QPushButton(icon(name, "#d0cfca"), "")
+            button.setFixedSize(24, 24)
+            button.setIconSize(QSize(15, 15))
+            button.setToolTip(hint)
+            button.setAccessibleName(hint)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(signal.emit)
+            header.addWidget(button)
+        box.addLayout(header)
+        self.picture = QLabel()
+        self.picture.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        self.picture.setFixedSize(208, 115)
+        self.picture.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        box.addWidget(self.picture)
+        self.setToolTip("Нажмите, чтобы открыть. Перетащите в другой угол чата.")
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.offset = None
+        self.hide()
+
+    def capture(self, web):
+        source = web.welcome if web.welcome.isVisible() else web.active()
+        title = web.active().url().host() or "Новая вкладка"
+        self.title.setText(self.title.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 150))
+        pixmap = source.grab()
+        self.picture.setPixmap(pixmap.scaled(
+            self.picture.size() * pixmap.devicePixelRatio(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation))
+        self.show()
+        self.raise_()
+
+    def hideEvent(self, event):
+        self.picture.clear()
+        super().hideEvent(event)
+
+    def place(self):
+        parent = self.parentWidget()
+        # Длинный черновик может поднять редактор. Никогда не закрываем его.
+        space_above = self.composer.y() - 66
+        space_below = parent.height() - self.composer.geometry().bottom() - 20
+        compact = max(space_above, space_below) < 151
+        self.picture.setVisible(not compact)
+        self.setFixedHeight(33 if compact else 151)
+        if space_below >= self.height() and (not self.top or space_above < self.height()):
+            y = parent.height() - self.height() - 16
+        elif self.top:
+            y = 58
+        else:
+            y = max(58, self.composer.y() - self.height() - 8)
+        self.move(16 if self.left else parent.width() - self.width() - 16, y)
+
+    def mousePressEvent(self, event):
+        self.offset = event.position().toPoint()
+        self.dragging = False
+
+    def mouseMoveEvent(self, event):
+        if self.offset is None:
+            return
+        diff = event.position().toPoint() - self.offset
+        if self.dragging or diff.manhattanLength() > 5:
+            self.dragging = True
+            self.move(self.pos() + diff)
+
+    def mouseReleaseEvent(self, event):
+        if self.offset is None:
+            return
+        self.offset = None
+        if self.dragging:
+            center = self.parentWidget().rect().center()
+            self.left = self.geometry().center().x() < center.x()
+            self.top = self.geometry().center().y() < center.y()
+            self.place()
+        else:
+            self.restore.emit()

@@ -13,34 +13,32 @@ class BrowserPanel(QFrame):
         self.running = False
         self.setObjectName("browserPanel")
         self.setStyleSheet("""
-            QFrame#browserPanel { background: #2b2b2b; border-radius: 14px; }
-            QLabel#browserTitle { font-weight: 600; }
-            QLabel#browserStep { color: #c7c7c7; font-size: 13px; }
-            QPlainTextEdit { background: #202020; padding: 5px; border-radius: 7px; }
-            QPushButton { background: #3b3b3b; padding: 6px 12px; font-size: 13px; }
-            QPushButton:hover { background: #484848; }
-            QPushButton#allow { background: #d5f5e8; color: #16342c; font-weight: 600; }
-            QPushButton#allow:hover { background: white; }
+            QFrame#browserPanel { background: #191918; border: 1px solid #353533; border-radius: 10px; }
+            QLabel#browserTitle { color: #eeede6; font-size: 13px; font-weight: 600; }
+            QLabel#browserStep { color: #c7c6bf; font-size: 13px; }
+            QPlainTextEdit { background: #101010; padding: 5px; border-radius: 6px; font-size: 13px; }
+            QPlainTextEdit#question { background: transparent; padding: 0; color: #d7d6cf; }
+            QPushButton { background: #2e2e2c; padding: 6px 9px; font-size: 12px; }
+            QPushButton:hover { background: #41413f; }
+            QPushButton#allow { background: #2764a5; color: white; font-weight: 600; }
+            QPushButton#allow:hover { background: #377ac4; }
             QPushButton#stop { color: #ffaaa7; }
-            QPushButton#journal { background: transparent; color: #bebebe; }
+            QPushButton#journal { background: transparent; color: #a7a69f; }
             QPushButton#journal:hover { color: white; }
         """)
         box = QVBoxLayout(self)
-        box.setContentsMargins(15, 10, 12, 12)
+        box.setContentsMargins(12, 9, 12, 11)
         box.setSpacing(6)
         row = QHBoxLayout()
         self.title = QLabel("Браузер")
         self.title.setObjectName("browserTitle")
         row.addWidget(self.title)
+        row.addStretch()
         self.journal = self._button("Шаги", "journal")
         self.journal.setCheckable(True)
         row.addWidget(self.journal)
-        row.addStretch()
-        self.take = self._button("Взять управление", "take")
-        self.stop = self._button("Стоп", "stop")
         self.hide_panel = self._button("Скрыть", "hide")
-        for widget in (self.take, self.stop, self.hide_panel):
-            row.addWidget(widget)
+        row.addWidget(self.hide_panel)
         box.addLayout(row)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -56,10 +54,18 @@ class BrowserPanel(QFrame):
         box.addWidget(self.step)
         self.question = QPlainTextEdit()
         self.question.setReadOnly(True)
-        self.question.setFixedHeight(74)
+        self.question.setObjectName("question")
+        self.question.setFixedHeight(64)
         box.addWidget(self.question)
+        actions = QHBoxLayout()
+        self.stop = self._button("Стоп", "stop")
+        self.take = self._button("Взять управление", "take")
         self.allow = self._button("Разрешить", "allow")
-        box.addWidget(self.allow, alignment=Qt.AlignmentFlag.AlignRight)
+        actions.addWidget(self.stop)
+        actions.addStretch()
+        actions.addWidget(self.take)
+        actions.addWidget(self.allow)
+        box.addLayout(actions)
 
         self.hide_panel.clicked.connect(self.hide)
         self.stop.clicked.connect(lambda: self._send("stop"))
@@ -78,6 +84,8 @@ class BrowserPanel(QFrame):
         self.allow.hide()
         self.question.clear()
         self.question.hide()
+        self.step.show()
+        self.title.setText("Браузер")
         if decision == "stop":
             self.take.hide()
             self.stop.hide()
@@ -99,7 +107,9 @@ class BrowserPanel(QFrame):
         self.allow.setText("Вернуть JARVIS" if kind == "manual" else "Разрешить")
         self.question.setVisible(kind == "confirm")
         self.question.setPlainText(message if kind == "confirm" else "")
-        self.step.setText("Проверьте действие перед подтверждением" if kind == "confirm" else message)
+        self.title.setText({"confirm": "Подтвердите действие", "manual": "Управляете вы"}.get(kind, "Браузер"))
+        self.step.setVisible(kind != "confirm")
+        self.step.setText(message if kind != "confirm" else "")
         # В журнале нет текстов форм, содержимого страниц и адресов с параметрами.
         if kind == "active":
             self.log.appendPlainText(message)
@@ -109,8 +119,7 @@ class BrowserPanel(QFrame):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.title.setVisible(self.width() >= 395)
-        self.take.setText("Взять управление" if self.width() >= 340 else "Вручную")
+        self.take.setText("Взять управление" if self.width() >= 380 else "Вручную")
 
     def reset(self):
         self.running = False

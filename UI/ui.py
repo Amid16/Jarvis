@@ -5,12 +5,12 @@ from math import ceil
 
 from PyQt6.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
-    QIcon, QPainter, QPixmap, QShortcut, QTextBlockFormat, QTextCursor, QTextDocument,
-    QTextOption,
+    QColor, QIcon, QPainter, QPixmap, QShortcut, QTextBlockFormat, QTextCursor, QTextDocument,
+    QTextFormat, QTextOption,
 )
 from PyQt6.QtSvg import QSvgRenderer
 from UI.browser_panel import BrowserPanel
-from UI.browser_view import BrowserPane
+from UI.browser_view import BrowserPane, BrowserPreview
 from PyQt6.QtWidgets import (
     QApplication, QSplitter, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
@@ -20,7 +20,9 @@ from PyQt6.QtWidgets import (
 
 # Векторные значки не зависят от шрифтов и текущей рабочей папки.
 PATHS = {
-    "panelRight": "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM15 4v16",
+    "maximize": "M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7",
+    "restore": "M20 10h-6V4M14 10l7-7M4 14h6v6M10 14l-7 7",
+    "enter": "M20 5v9H4m5-5-5 5 5 5",
     "back": "M20 12H4M11 5l-7 7 7 7",
     "forward": "M4 12h16M13 5l7 7-7 7",
     "minus": "M5 12h14",
@@ -82,41 +84,42 @@ SUGGESTIONS = (
 )
 
 STYLE = """
-QWidget { color: #ececec; font-size: 14px; background: transparent; border: 0; }
-QWidget#chat, QDialog { background: #212121; }
-QSplitter::handle { background: #333; }
-QSplitter::handle:hover { background: #599480; }
-QFrame#sidebar { background: #171717; }
-QLabel#brand { font-weight: 600; font-size: 19px; }
-QLabel#status, QLabel#note { color: #aaa; font-size: 13px; }
-QLabel#section { color: #a6a6a6; font-size: 13px; font-weight: 600; padding: 18px 12px 6px; }
-QLabel#heading { font-size: 31px; font-weight: 600; color: #fafafa; }
-QLabel#footnote { color: #9b9b9b; font-size: 12px; }
-QLabel#avatar { background: #256c5d; border-radius: 17px; color: white; font-weight: 600; }
-QLabel#name { font-weight: 600; }
-QFrame#profile { border-top: 1px solid #303030; }
-QPushButton, QLineEdit { padding: 0; border-radius: 9px; }
-QPushButton:hover, QLineEdit:hover, QLineEdit:focus { background: #323232; }
-QPushButton:pressed { background: #3c3c3c; }
+QWidget { color: #d7d6cf; font-size: 14px; background: transparent; border: 0; }
+QWidget#chat, QDialog { background: #0d0d0d; }
+QSplitter::handle { background: transparent; }
+QSplitter::handle:hover { background: #244669; border-radius: 4px; }
+QFrame#sidebar { background: #191918; border-right: 1px solid #2e2e2d; }
+QLabel#brand { font-weight: 600; font-size: 15px; color: #f1f0eb; }
+QLabel#status { color: #a4a39c; font-size: 12px; }
+QLabel#title, QLabel#note { color: #9e9d96; font-size: 14px; }
+QLabel#section { color: #96958e; font-size: 12px; padding: 18px 9px 5px; }
+QLabel#heading { font-size: 27px; font-weight: 600; color: #efeee8; }
+QLabel#footnote { color: #919089; font-size: 12px; }
+QLabel#avatar { background: #313130; border-radius: 14px; color: #e7e6df; font-weight: 600; }
+QFrame#profile { border-top: 1px solid #282827; }
+QPushButton, QLineEdit { padding: 0; border-radius: 6px; }
+QPushButton:hover, QLineEdit:hover, QLineEdit:focus { background: #2e2e2c; }
+QPushButton:pressed { background: #393938; }
 QPushButton:disabled { color: #888; }
-QPushButton#nav { text-align: left; padding-left: 11px; font-size: 15px; }
-QLineEdit { padding: 0 10px 0 38px; font-size: 15px; placeholder-text-color: #ececec; }
-QListWidget { outline: none; }
-QListWidget::item { height: 38px; padding: 0 12px; border-radius: 9px; }
-QListWidget::item:hover { background: #262626; }
-QListWidget::item:selected { background: #303030; color: #fafafa; }
-QFrame#composer { background: #303030; border-radius: 27px; }
-QTextEdit#editor { font-size: 16px; selection-background-color: #37608e; placeholder-text-color: #aaa; }
-QPushButton#round { border-radius: 18px; }
-QPushButton#round:hover, QPushButton#tools:hover { background: #424242; }
-QPushButton#tools { border-radius: 18px; padding: 0 11px; }
-QPushButton#send { background: #fafafa; border-radius: 18px; }
-QPushButton#send:hover { background: #dedede; }
-QPushButton#send:disabled { background: #a3a3a3; }
-QPushButton#suggestion { border: 1px solid #444; border-radius: 19px;
-                        font-size: 14px; color: #c4c4c4; padding: 0 14px; }
-QTextBrowser { font-size: 16px; selection-background-color: #37608e; }
-QTextBrowser#user { background: #303030; border-radius: 20px; padding: 10px 17px; }
+QPushButton#nav { text-align: left; padding-left: 9px; font-size: 14px; }
+QLineEdit { padding: 0 9px 0 32px; font-size: 14px; placeholder-text-color: #d7d6cf; }
+QListWidget { outline: none; font-size: 13px; }
+QListWidget::item { height: 31px; padding: 0 9px; border-radius: 6px; }
+QListWidget::item:hover { background: #272726; }
+QListWidget::item:selected { background: #373735; color: #fafafa; }
+QFrame#composer { background: #20201f; border: 1px solid #3c3c39; border-radius: 11px; }
+QTextEdit#editor { font-size: 14px; selection-background-color: #37608e; placeholder-text-color: #999890; }
+QPushButton#round, QPushButton#tools, QPushButton#send { border-radius: 6px; }
+QPushButton#tools, QPushButton#read { padding: 0 6px; font-size: 12px; color: #bdbcb6; }
+QPushButton#read:checked, QPushButton#tools:checked { color: #79baff; background: #142031; }
+QPushButton#read:checked:hover, QPushButton#tools:checked:hover { background: #1b314b; }
+QPushButton#send { background: #306aac; }
+QPushButton#send:hover { background: #377ac4; }
+QPushButton#send:disabled { background: transparent; }
+QPushButton#suggestion { border: 1px solid #363634; border-radius: 9px;
+                        font-size: 13px; color: #c4c4bf; padding: 0 12px; }
+QTextBrowser { font-size: 15px; color: #d2d1c9; selection-background-color: #37608e; }
+QTextBrowser#user { background: #15202e; color: #69afff; border-radius: 10px; padding: 10px 14px; }
 QTextBrowser#thinking { color: #b6b6b6; font-size: 14px; padding-left: 13px;
                         border-left: 2px solid #474747; }
 QPushButton#thoughts { color: #bdbdbd; padding: 3px 8px 3px 0; }
@@ -139,9 +142,9 @@ def button(name, hint, text="", style="round", size=20, color="#ececec"):
     widget.setToolTip(hint)
     widget.setAccessibleName(hint)
     if not text:
-        widget.setFixedSize(36, 36)
+        widget.setFixedSize(29, 29)
     else:
-        widget.setFixedHeight(40 if style == "nav" else 38)
+        widget.setFixedHeight(34 if style == "nav" else 32)
     return widget
 
 
@@ -160,6 +163,30 @@ def layout(parent=None, *, row=False, gap=0, margins=(0, 0, 0, 0)):
     return box
 
 
+class ElidedLabel(QLabel):
+    """Однострочная подпись с полным текстом во всплывающей подсказке."""
+
+    def __init__(self, style, text=""):
+        super().__init__()
+        self.setObjectName(style)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.set_full_text(text)
+
+    def set_full_text(self, text):
+        self.full_text = text
+        self.setToolTip(text)
+        self._fit()
+
+    def _fit(self):
+        self.setText(self.fontMetrics().elidedText(
+            self.full_text, Qt.TextElideMode.ElideRight, max(0, self.width() - 3)))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+
 class PromptEdit(QTextEdit):
     submitted = pyqtSignal()
 
@@ -170,9 +197,9 @@ class PromptEdit(QTextEdit):
         self.setPlaceholderText("Спросите что-нибудь")
         self.setTabChangesFocus(True)
         self.document().setDocumentMargin(0)
-        self.setFixedHeight(29)
+        self.setFixedHeight(22)
         self.document().documentLayout().documentSizeChanged.connect(
-            lambda size: self.setFixedHeight(min(146, max(29, ceil(size.height()) + 4)))
+            lambda size: self.setFixedHeight(min(146, max(22, ceil(size.height()) + 4)))
         )
 
     def keyPressEvent(self, event):
@@ -230,7 +257,12 @@ class Message(QTextBrowser):
             block = cursor.blockFormat()
             block.setNonBreakableLines(False)
             block.setLineHeight(120, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
-            if cursor.blockNumber() and not cursor.currentList():
+            if block.hasProperty(QTextFormat.Property.BlockCodeFence):
+                block.setBackground(QColor("#1c1c1b"))
+                block.setTextIndent(10)
+                block.setRightMargin(2)
+                block.setLineHeight(100, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+            elif cursor.blockNumber() and not cursor.currentList():
                 block.setTopMargin(8)
             cursor.setBlockFormat(block)
             if not cursor.movePosition(QTextCursor.MoveOperation.NextBlock):
@@ -340,21 +372,24 @@ class ChatView(QWidget):
         window = layout(self, row=True)
         self.sidebar = QFrame()
         self.sidebar.setObjectName("sidebar")
-        self.sidebar.setFixedWidth(252)
+        self.sidebar.setFixedWidth(235)
         self._build_sidebar(user_name)
         window.addWidget(self.sidebar)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.splitter.setHandleWidth(5)
+        self.splitter.setHandleWidth(9)
         self.splitter.setChildrenCollapsible(False)
-        window.addWidget(self.splitter, 1)
+        self.workspace = layout(row=True)
+        self.workspace.addWidget(self.splitter)
+        window.addLayout(self.workspace, 1)
         self.chat_column = QWidget()
-        self.chat_column.setMinimumWidth(345)
+        self.chat_column.setMinimumWidth(340)
         self.splitter.addWidget(self.chat_column)
         main = layout(self.chat_column)
         self.web = BrowserPane(icon)
         self.splitter.addWidget(self.web)
         self.web.reveal.connect(self.reveal_browser)
-        self.read_tab = self.web.read_tab
+        self.web.minimize.connect(self.minimize_browser)
+        self.web.maximize.connect(self.toggle_maximize)
         self._browser_sizes = None
         self._build_header(main)
         self._build_messages(main)
@@ -366,8 +401,12 @@ class ChatView(QWidget):
         self.heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
         main.addWidget(self.heading)
         self.prompt_area = QWidget()
-        self.prompt_area.setMaximumWidth(784)
+        self.prompt_area.setMaximumWidth(792)
         self._build_composer()
+        self.preview = BrowserPreview(self.chat_column, self.prompt_area, icon)
+        self.preview.restore.connect(self.reveal_browser)
+        self.preview.dismiss.connect(self.web.dismiss)
+        self.prompt_area.installEventFilter(self)
         prompt_row = layout(row=True)
         prompt_row.addWidget(self.prompt_area)
         main.addLayout(prompt_row)
@@ -376,13 +415,15 @@ class ChatView(QWidget):
         self.footnote = label("JARVIS может ошибаться. Проверяйте важную информацию.", "footnote")
         self.footnote.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.footnote.setWordWrap(True)
-        self.footnote.setFixedHeight(39)
+        self.footnote.setFixedHeight(32)
         main.addWidget(self.footnote)
 
         self.line.submitted.connect(self.send.click)
         self.line.textChanged.connect(self._update_controls)
         self.collapse.clicked.connect(self.toggle_sidebar)
         self.expand.clicked.connect(self.toggle_sidebar)
+        QShortcut("Ctrl+Shift+B", self, activated=self.toggle_browser)
+        QShortcut("Ctrl+\\", self, activated=self.close_pane)
         QShortcut("Ctrl+N", self, activated=self.new_chat.click)
         QShortcut("Ctrl+K", self, activated=self.focus_search)
         self.chat_column.installEventFilter(self)
@@ -390,35 +431,36 @@ class ChatView(QWidget):
         self._update_controls()
 
     def _build_sidebar(self, user_name):
-        column = layout(self.sidebar, margins=(10, 10, 10, 0), gap=2)
+        column = layout(self.sidebar, margins=(8, 10, 8, 0), gap=1)
         top = layout(row=True, margins=(8, 0, 0, 10))
         logo = QLabel()
-        logo.setPixmap(icon("logo").pixmap(30, 30))
+        logo.setPixmap(icon("logo", "#d0cfc8").pixmap(23, 23))
         self.collapse = button("panel", "Свернуть панель", color="#b4b4b4")
         top.addWidget(logo)
         top.addStretch()
         top.addWidget(self.collapse)
         column.addLayout(top)
-        self.new_chat = button("new", "Новый чат (Ctrl+N)", " Новый чат", "nav")
+        self.new_chat = button("plus", "Новый чат (Ctrl+N)", "  Новый чат", "nav", 16)
         column.addWidget(self.new_chat)
         self.search = QLineEdit()
-        self.search.setFixedHeight(40)
+        self.search.setFixedHeight(34)
         self.search.setPlaceholderText("Поиск по чатам")
         self.search.setToolTip("Поиск по чатам (Ctrl+K)")
         self.search.setClearButtonEnabled(True)
         magnifier = QLabel(self.search)
-        magnifier.setPixmap(icon("search").pixmap(20, 20))
-        magnifier.move(11, 10)
+        magnifier.setPixmap(icon("search").pixmap(16, 16))
+        magnifier.move(9, 9)
         magnifier.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         column.addWidget(self.search)
-        self.files = button("folder", "Открыть папку workspace", " Рабочая папка", "nav")
-        self.memory = button("memory", "Показать память JARVIS", " Память", "nav")
+        self.files = button("folder", "Открыть папку workspace", "  Рабочая папка", "nav", 16)
+        self.memory = button("memory", "Показать память JARVIS", "  Память", "nav", 16)
         column.addWidget(self.files)
         column.addWidget(self.memory)
         self.section = label("Недавние", "section")
         column.addWidget(self.section)
         self.history = QListWidget()
         self.history.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.history.setIconSize(QSize(14, 14))
         self.history.setTextElideMode(Qt.TextElideMode.ElideRight)
         column.addWidget(self.history, 1)
 
@@ -427,7 +469,7 @@ class ChatView(QWidget):
         bottom = layout(profile, row=True, gap=10, margins=(9, 14, 0, 14))
         avatar = label(user_name[:1].upper(), "avatar")
         avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        avatar.setFixedSize(34, 34)
+        avatar.setFixedSize(28, 28)
         bottom.addWidget(avatar)
         name = label(user_name, "name")
         name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -444,38 +486,29 @@ class ChatView(QWidget):
         self.options.clicked.connect(lambda: self._popup(menu, self.options))
 
     def _build_header(self, main):
-        header = layout(row=True, gap=11, margins=(22, 12, 24, 12))
-        self.expand = button("panel", "Показать панель")
+        header = layout(row=True, gap=7, margins=(28, 10, 24, 9))
+        self.expand = button("panel", "Показать панель", size=17)
         header.addWidget(self.expand)
         self.brand = label("JARVIS", "brand")
-        self.brand.setFixedHeight(36)
         header.addWidget(self.brand)
-        self.browser = button("globe", "Показать или скрыть браузер справа", " Браузер", "tools", 17)
+        header.addWidget(label("/", "title"))
+        self.title = ElidedLabel("title", "Новый чат")
+        header.addWidget(self.title, 1)
+        self.browser = button("globe", "Показать или скрыть браузер (Ctrl+Shift+B)", " Браузер", "tools", 16)
+        self.browser.setCheckable(True)
         header.addWidget(self.browser)
-        header.addStretch()
-        self.dot = QLabel()
-        self.dot.setFixedSize(7, 7)
-        header.addWidget(self.dot)
-        self.status = label("", "status")
-        self.status.setMinimumWidth(0)
-        header.addWidget(self.status)
         main.addLayout(header)
-        panel = layout(row=True, margins=(20, 0, 20, 0))
-        self.browser_panel = BrowserPanel()
-        panel.addWidget(self.browser_panel)
-        main.addLayout(panel)
-        self.set_status("Загрузка…")
 
     def _build_messages(self, main):
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         page = QWidget()
-        center = layout(page, row=True, margins=(24, 0, 24, 0))
+        center = layout(page, row=True, margins=(28, 0, 28, 0))
         self.transcript = QWidget()
         self.transcript.setMaximumWidth(736)
         center.addWidget(self.transcript)
-        self.messages = layout(self.transcript, gap=19, margins=(0, 26, 0, 12))
+        self.messages = layout(self.transcript, gap=14, margins=(0, 7, 0, 12))
         self.messages.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.scroll.setWidget(page)
         bar = self.scroll.verticalScrollBar()
@@ -486,31 +519,44 @@ class ChatView(QWidget):
         main.addWidget(self.scroll, 20)
 
     def _build_composer(self):
-        outer = layout(self.prompt_area, gap=19, margins=(24, 27, 24, 0))
+        outer = layout(self.prompt_area, gap=4, margins=(28, 13, 28, 7))
+        self.browser_panel = BrowserPanel()
+        outer.addWidget(self.browser_panel)
         self.composer = QFrame()
         self.composer.setObjectName("composer")
-        field = layout(self.composer, gap=11, margins=(11, 16, 11, 10))
-        editor = layout(row=True, margins=(10, 0, 6, 0))
+        field = layout(self.composer, row=True, gap=6, margins=(12, 6, 6, 6))
         self.line = PromptEdit()
-        editor.addWidget(self.line)
-        field.addLayout(editor)
-        actions = layout(row=True, gap=3)
-        self.attach = button("plus", "Выбрать изображение из рабочей папки", size=22)
-        self.tools = button("tune", "Инструменты JARVIS", " Инструменты", "tools", 18)
-        self.mic = button("mic", "Диктовать")
-        self.send = button("send", "Отправить (Enter)", style="send", size=21, color="#141414")
-        self.stop_response = button("stop", "Остановить ответ (Esc)", style="send", size=23, color="#141414")
+        field.addWidget(self.line, 1)
+        self.send = button("enter", "Отправить (Enter)", style="send", size=17)
+        self.stop_response = button("stop", "Остановить ответ (Esc)", style="send", size=18)
         self.set_generating(False)
         QShortcut("Esc", self, activated=self.stop_response.click)
-        actions.addWidget(self.attach)
-        actions.addWidget(self.tools)
-        actions.addStretch()
-        actions.addWidget(self.mic)
-        actions.addSpacing(2)
-        actions.addWidget(self.send)
-        actions.addWidget(self.stop_response)
-        field.addLayout(actions)
+        field.addWidget(self.send)
+        field.addWidget(self.stop_response)
         outer.addWidget(self.composer)
+        actions = layout(row=True, gap=2)
+        self.attach = button("plus", "Выбрать изображение из рабочей папки", size=17)
+        self.mic = button("mic", "Диктовать", size=16)
+        self.tools = button("tune", "Инструменты JARVIS", " Инструменты", "tools", 15)
+        self.read_tab = button("globe", "Запрашивать доступ к активной вкладке перед каждым ответом",
+                               " Читать вкладку", "read", 14)
+        self.read_tab.setCheckable(True)
+        self.read_tab.toggled.connect(lambda checked: self.read_tab.setIcon(
+            icon("check", "#79baff") if checked else icon("globe", "#bdbcb6")))
+        for control in (self.attach, self.mic, self.tools, self.read_tab):
+            control.setFixedHeight(26)
+            actions.addWidget(control)
+        actions.addSpacing(6)
+        self.status = ElidedLabel("status")
+        self.status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        actions.addWidget(self.status, 1)
+        self.dot = QLabel()
+        self.dot.setFixedSize(8, 8)
+        actions.addSpacing(5)
+        actions.addWidget(self.dot)
+        actions.addSpacing(5)
+        outer.addLayout(actions)
+        self.set_status("Загрузка…")
         self.hints = QWidget()
         self.hints.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         choices = layout(self.hints, row=True, gap=9)
@@ -543,17 +589,52 @@ class ChatView(QWidget):
         self.line.insertPlainText(text)
         self.line.setFocus()
 
+    def toggle_browser(self):
+        if self.web.isHidden():
+            self.browser.click()
+        else:
+            self.web.dismiss.emit()
+
+    def close_pane(self):
+        if not self.web.isHidden() or not self.preview.isHidden():
+            self.web.dismiss.emit()
+
     def reveal_browser(self):
         if not self.web.isHidden():
             return
+        self.preview.hide()
         self.web.show()
         self._update_layout()
-        self.splitter.setSizes(self._browser_sizes or [480, 520])
+        self.splitter.setSizes(self._browser_sizes or [560, 440])
+
+    def minimize_browser(self):
+        if self.web.isHidden() or self._busy or self._recording:
+            return
+        if not self.chat_column.isHidden():
+            self._browser_sizes = self.splitter.sizes()
+        self.chat_column.show()
+        self.preview.capture(self.web)
+        self.web.hide()
+        self._update_layout()
+        self.line.setFocus()
+
+    def toggle_maximize(self):
+        if self.web.isHidden():
+            return
+        restore = self.chat_column.isHidden()
+        if not restore:
+            self._browser_sizes = self.splitter.sizes()
+        self.chat_column.setVisible(restore)
+        self._update_layout()
+        if restore:
+            self.splitter.setSizes(self._browser_sizes)
 
     def hide_browser(self):
-        if not self.web.isHidden():
+        if not self.web.isHidden() and not self.chat_column.isHidden():
             self._browser_sizes = self.splitter.sizes()
         self.read_tab.setChecked(False)
+        self.preview.hide()
+        self.chat_column.show()
         self.web.hide()
         self._update_layout()
         self.line.setFocus()
@@ -565,6 +646,8 @@ class ChatView(QWidget):
         self._update_layout()
 
     def focus_search(self):
+        if self.chat_column.isHidden():
+            self.toggle_maximize()
         if not self.web.isHidden() and self.width() < 980:
             self.web.dismiss.emit()
         self._collapsed = False
@@ -579,14 +662,25 @@ class ChatView(QWidget):
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Type.Resize and obj is self.chat_column:
             self._fit_chat()
+        elif obj is self.prompt_area and event.type() in (QEvent.Type.Move, QEvent.Type.Resize):
+            if not self.preview.isHidden():
+                self.preview.place()
         return super().eventFilter(obj, event)
 
     def _update_layout(self):
         browsing = not self.web.isHidden()
+        expanded = self.chat_column.isHidden()
+        gap = 9 if browsing else 0
+        self.workspace.setContentsMargins(gap if expanded else 0, gap, gap, gap)
+        self.web.set_expanded(expanded)
+        self.browser.setChecked(browsing)
+        self.browser.setIcon(icon("globe", "#79baff" if browsing else "#c5c4bc"))
+        self.read_tab.setVisible(browsing or not self.preview.isHidden())
+        self.footnote.setVisible(not browsing and self.preview.isHidden())
         collapsed = self._collapsed
         if collapsed is None:
-            collapsed = self.width() < (1320 if browsing else 900)
-        if browsing and self.width() < 980:
+            collapsed = self.width() < (1120 if browsing else 900)
+        if expanded or (browsing and self.width() < 980):
             collapsed = True
         self.sidebar.setVisible(not collapsed)
         self.expand.setVisible(collapsed)
@@ -594,14 +688,17 @@ class ChatView(QWidget):
 
     def _fit_chat(self):
         width = self.chat_column.width()
-        self.brand.setVisible(width >= 440)
-        self.browser.setText(" Браузер" if width >= 510 else "")
-        self.browser.setFixedWidth(126 if width >= 510 else 38)
-        self.tools.setText(" Инструменты" if width >= 410 else "")
-        self.tools.setFixedWidth(157 if width >= 410 else 38)
-        self.status.setMaximumWidth(max(140, width - (370 if width >= 510 else 200)))
+        self.browser.setText(" Браузер" if width >= 465 else "")
+        self.browser.setFixedWidth(93 if width >= 465 else 32)
+        full_tools = width >= (540 if not self.read_tab.isHidden() else 410)
+        self.tools.setText(" Инструменты" if full_tools else "")
+        self.tools.setFixedWidth(123 if full_tools else 29)
+        self.read_tab.setText(" Читать вкладку" if width >= 420 else " Вкладка")
+        self.read_tab.setFixedWidth(135 if width >= 420 else 87)
+        if not self.preview.isHidden():
+            self.preview.place()
         self.hints.setVisible(self._empty and self.show_hints.isChecked()
-                              and width >= max(740, self.hints.sizeHint().width() + 48))
+                              and width >= max(740, self.hints.sizeHint().width() + 56))
 
     def set_empty(self, empty):
         self._empty = empty
@@ -611,8 +708,8 @@ class ChatView(QWidget):
         self._update_layout()
 
     def set_status(self, text, ready=False):
-        self.status.setText(text)
-        color = "#62c89d" if ready else "#e2ad62"
+        self.status.set_full_text(text)
+        color = "#509fff" if ready else "#e2ad62"
         self.dot.setStyleSheet(f"background: {color}; border-radius: 3px;")
 
     def set_busy(self, busy, recording=False):
@@ -628,6 +725,8 @@ class ChatView(QWidget):
         for widget in (self.new_chat, self.history, self.memory, self.browser, self.read_tab, self.line,
                        self.tools, self.hints, self.attach):
             widget.setEnabled(available)
+        self.web.minimize_button.setEnabled(available)
+        self.web.maximize_button.setEnabled(available or self.chat_column.isHidden())
         self.mic.setEnabled(not self._busy)
         self.send.setEnabled(available and bool(self.line.toPlainText().strip()))
 
@@ -635,11 +734,12 @@ class ChatView(QWidget):
         self.history.clear()
         query = self.search.text().casefold().strip()
         for key, title in chats:
-            item = QListWidgetItem(title, self.history)
+            item = QListWidgetItem(icon("chat", "#888781"), title, self.history)
             item.setData(Qt.ItemDataRole.UserRole, key)
             item.setToolTip(title)
             if key == current:
                 self.history.setCurrentItem(item)
+                self.title.set_full_text(title)
         self.section.setVisible(bool(self.history.count() or query))
         self.section.setText("Ничего не найдено" if not self.history.count() else "Недавние")
 
@@ -647,6 +747,8 @@ class ChatView(QWidget):
         self.streaming = None
         while self.messages.count():
             self.messages.takeAt(0).widget().deleteLater()
+        first = next((text for role, text in messages if role == "user" and text), "Новый чат")
+        self.title.set_full_text(first.splitlines()[0][:80])
         self.set_empty(not messages)
         # Текст остаётся доступен целиком. Виджеты создаём по мере чтения.
         self._history_distance = None
@@ -684,6 +786,8 @@ class ChatView(QWidget):
         self._add_history_page()
 
     def append_message(self, role, text):
+        if self._empty and role == "user" and text:
+            self.title.set_full_text(text.splitlines()[0][:80])
         self.set_empty(False)
         self.messages.addWidget(self._message_widget(role, text))
         self._follow = True
@@ -698,11 +802,11 @@ class ChatView(QWidget):
             line = QWidget(self.transcript)
             line.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
             row = layout(line, row=True)
-            row.addStretch(1)
             message = Message(line, role, text)
             width = max(message.fontMetrics().horizontalAdvance(s) for s in text.split("\n"))
             message.setMaximumWidth(width + 39)
-            row.addWidget(message, 4)
+            row.addWidget(message, 6)
+            row.addStretch(1)
             return line
         else:
             answer = Answer(self)
@@ -721,7 +825,30 @@ class ChatView(QWidget):
         self.streaming.add_delta(kind, text)
         self._scroll_if_following()
 
+    def _show_browser_steps(self, steps):
+        # Журнал существует только в текущем представлении чата.
+        group = QWidget(self.transcript)
+        group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        column = layout(group, gap=4)
+        toggle = button("right", "Показать или скрыть шаги браузера",
+                        f" Шаги браузера · {len(steps.splitlines())}", "thoughts", 14, "#aaa")
+        toggle.setCheckable(True)
+        details = label(steps, "note")
+        details.setWordWrap(True)
+        details.hide()
+        toggle.toggled.connect(details.setVisible)
+        toggle.toggled.connect(lambda opened: toggle.setIcon(icon("down" if opened else "right", "#aaa")))
+        column.addWidget(toggle, alignment=Qt.AlignmentFlag.AlignLeft)
+        column.addWidget(details)
+        index = self.messages.indexOf(self.streaming) if self.streaming else -1
+        self.messages.insertWidget(index, group)
+
     def finish_reply(self, kind, text):
+        if self.browser_panel.running:
+            steps = self.browser_panel.log.toPlainText()
+            self.browser_panel.reset()
+            if steps:
+                self._show_browser_steps(steps)
         self.set_generating(False)
         role = "assistant" if kind in ("chat", "stopped") else kind
         if self.streaming is not None:
