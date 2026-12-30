@@ -19,6 +19,7 @@ class Turn:
     notes: list[str]
     actions: list[str]
     images: tuple[bytes, ...] = field(default=(), repr=False)
+    thinking: str = field(default="", repr=False)
 
     def visible(self):
         yield "user", self.question
@@ -26,6 +27,8 @@ class Turn:
             yield "images", self.images
         for note in self.notes:
             yield "note", note
+        if self.thinking:
+            yield "thinking", self.thinking
         if self.kind == "stopped":
             if self.answer:
                 yield "assistant", self.answer
@@ -58,6 +61,10 @@ class ChatHistory:
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS by_chat ON turns(chat_id, id);
+            CREATE TABLE IF NOT EXISTS turn_thinking (
+                turn_id INTEGER PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+                content TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS turn_images (
                 turn_id INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
                 position INTEGER NOT NULL,
@@ -79,9 +86,11 @@ class ChatHistory:
         if query:
             condition = """
                 AND (instr(fold(t.question), ?) OR instr(fold(t.answer), ?)
-                     OR (t.notes <> '[]' AND instr(note_text(t.notes), ?)))
+                     OR (t.notes <> '[]' AND instr(note_text(t.notes), ?))
+                     OR EXISTS (SELECT 1 FROM turn_thinking r
+                                WHERE r.turn_id=t.id AND instr(fold(r.content), ?)))
             """
-            params = (query, query, query)
+            params = (query, query, query, query)
         # EXISTS завершает поиск после первого совпадения. Порядок задаёт
         # последняя реплика всего чата, даже если нашлась только первая.
         return self.db.execute("""
@@ -108,15 +117,17 @@ class ChatHistory:
 
     def load(self, chat_id):
         rows = self.db.execute("""
-            SELECT t.id, question, answer, kind, notes, actions, i.data
-            FROM turns AS t LEFT JOIN turn_images AS i ON i.turn_id=t.id
+            SELECT t.id, question, answer, kind, notes, actions, r.content, i.data
+            FROM turns AS t
+            LEFT JOIN turn_thinking AS r ON r.turn_id=t.id
+            LEFT JOIN turn_images AS i ON i.turn_id=t.id
             WHERE t.chat_id=? ORDER BY t.id, i.position
         """, (chat_id,))
         for _, group in groupby(rows, key=lambda row: row[0]):
             parts = list(group)
-            _, question, answer, kind, notes, actions, _ = parts[0]
+            _, question, answer, kind, notes, actions, thinking, _ = parts[0]
             images = tuple(row[-1] for row in parts if row[-1] is not None)
-            yield Turn(question, answer, kind, json.loads(notes), json.loads(actions), images)
+            yield Turn(question, answer, kind, json.loads(notes), json.loads(actions), images, thinking or "")
 
     def append(self, turn):
         # Заголовок появляется только при первой отправке. Вопрос, ответ
@@ -133,6 +144,9 @@ class ChatHistory:
             """, (chat_id, turn.question, turn.answer, turn.kind,
                   json.dumps(turn.notes, ensure_ascii=False),
                   json.dumps(turn.actions, ensure_ascii=False))).lastrowid
+            if turn.thinking:
+                self.db.execute("INSERT INTO turn_thinking(turn_id, content) VALUES (?, ?)",
+                                (turn_id, turn.thinking))
             if turn.images:
                 self.db.executemany(
                     "INSERT INTO turn_images(turn_id, position, data) VALUES (?, ?, ?)",

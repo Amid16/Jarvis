@@ -1,5 +1,6 @@
 """Реальные SQLite и инструменты, ответы Ollama заданы в тестах."""
 
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -11,7 +12,7 @@ from ai.action_context import ActionContext, MAX_CONTEXT_CHARS
 from ai.ollama import OllamaProvider, overwrite_allowed
 from config import OLLAMA_AGENT_MODEL, OLLAMA_CHAT_MODEL
 from core.jarvis import Jarvis
-from memory.chat_history import ChatHistory
+from memory.chat_history import ChatHistory, Turn
 from tools import ToolSuccess
 
 
@@ -63,6 +64,38 @@ class HistoryTest(unittest.TestCase):
             final or response("Готово."),
         ])
         return core.handle_message("Выполни задачу")
+
+    def test_saved_thinking_is_separate_from_images_notes_and_agent_context(self):
+        history = ChatHistory("window", self.path)
+        self.addCleanup(history.close)
+        old = Turn("Старый вопрос", "Ответ", "chat", [], [])
+        history.append(old)
+        new = Turn("Новый вопрос", "Текст", "chat", ["Пометка"], ["Сведения"],
+                   images=(b"one", b"two"), thinking="Первая строка\nВторая строка")
+        history.append(new)
+        self.assertEqual(list(history.load(history.current)), [old, new])
+        core = self.start()
+        self.assertEqual(core.transcript, [
+            ("user", "Старый вопрос"), ("assistant", "Ответ"),
+            ("user", "Новый вопрос"), ("images", new.images), ("note", "Пометка"),
+            ("thinking", new.thinking), ("assistant", "Текст"),
+        ])
+        self.assertNotIn("Первая строка", str(core.conversation.messages))
+        self.assertEqual(core.actions.entries, ["Сведения"])
+
+    def test_non_streaming_ollama_history_excludes_thinking_from_next_request(self):
+        history = ChatHistory("console", self.path)
+        core = Jarvis(OllamaProvider(), Mock(), background_memory=False, history=history)
+        self.addCleanup(core.shutdown)
+        with patch("ai.ollama.urllib.request.urlopen") as post:
+            post.return_value.__enter__.return_value.read.side_effect = [
+                json.dumps({"message": {"content": "Ответ", "thinking": "Тестовое поле"}}).encode(),
+                json.dumps(response("Второй ответ")).encode(),
+            ]
+            self.assertEqual(core.handle_message("Первый вопрос").text, "Ответ")
+            self.assertEqual(core.handle_message("Второй вопрос").text, "Второй ответ")
+            self.assertNotIn("Тестовое поле", post.call_args.args[0].data.decode())
+        self.assertEqual([turn.thinking for turn in history.load(core.chat_id)], ["Тестовое поле", ""])
 
     def test_recall_after_restart_and_chat_isolation(self):
         core = self.start()

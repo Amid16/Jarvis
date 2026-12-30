@@ -186,7 +186,9 @@ class Jarvis:
         self._chat_turns = chat_turns
 
     def _save_turn(self, text, reply, images):
-        turn = Turn(text, reply.text, reply.kind, reply.notes, self.actions.take_pending(), images)
+        # Берём и при остановке или ошибке, пока следующий запрос не сбросил поток.
+        thinking = self.provider.thinking.take() if isinstance(self.provider, OllamaProvider) else ""
+        turn = Turn(text, reply.text, reply.kind, reply.notes, self.actions.take_pending(), images, thinking)
         self.transcript.extend(turn.visible())
         try:
             self.history.append(turn)

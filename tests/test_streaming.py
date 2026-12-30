@@ -107,9 +107,12 @@ class StreamWindowTest(unittest.TestCase):
         threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True).start()
         self.addCleanup(server.shutdown)
         self.addCleanup(server.resume.set)
+        self.addCleanup(self.close_window)
+        self.start_window()
+
+    def start_window(self):
         self.window = MainWindow()
         self.view = self.window.view
-        self.addCleanup(self.close_window)
         self.window.show()
         self.wait(lambda: self.window.initialized)
 
@@ -249,7 +252,7 @@ class StreamWindowTest(unittest.TestCase):
         self.assertFalse(self.view.stop_response.isVisible())
         self.assertEqual(self.view.findChildren(Message, "assistant"), [answer.body])
         self.assertEqual(answer.body.toPlainText(), "Привет, мир!")
-        self.assertNotIn("Тестовое поле", str(self.window.worker.jarvis.transcript))
+        self.assertIn(("thinking", "Тестовое поле"), self.window.worker.jarvis.transcript)
         self.assertNotIn("Тестовое поле", str(self.window.worker.jarvis.conversation.messages))
         answer.findChild(QPushButton, "round").click()
         self.assertEqual(self.app.clipboard().text(), "Привет, **мир**!")
@@ -270,6 +273,75 @@ class StreamWindowTest(unittest.TestCase):
             self.wait(ended.is_set)
             self.assertEqual(answer.speaker.toolTip(), "Озвучить ответ")
 
+    def test_thinking_survives_restart_without_entering_next_prompt(self):
+        self.server.resume.set()
+        self.send()
+        self.wait(self.view.line.isEnabled)
+        key = self.window.current
+        self.close_window()
+        self.start_window()
+        core = self.window.worker.jarvis
+        self.assertEqual(core.chat_id, key)
+        self.assertEqual(core.list_chats("ТЕСТОВОЕ ПОЛЕ"), [(key, "Привет")])
+        self.assertEqual(len(self.server.requests), 1)
+        answer = self.view.transcript.findChild(Answer)
+        self.assertTrue(answer.thoughts.isHidden())
+        toggle = answer.findChild(QPushButton, "thoughts")
+        toggle.click()
+        self.wait(answer.thoughts.isVisible)
+        self.assertEqual(answer.thoughts.toPlainText(), "Тестовое поле")
+        self.assertEqual(answer.body.toPlainText(), "Привет, мир!")
+        toggle.click()
+        self.assertFalse(answer.thoughts.isVisible())
+        self.server.parts = [{"message": {"content": "Готово"}, "done": True}]
+        self.send()
+        self.wait(self.view.line.isEnabled)
+        self.assertNotIn("Тестовое поле", str(self.server.requests[-1]["messages"]))
+        self.assertNotIn("Тестовое поле", str(core.conversation.messages))
+        self.assertEqual([turn.thinking for turn in core.history.load(key)], ["Тестовое поле", ""])
+        self.assertEqual(len(self.view.transcript.findChildren(Message, "thinking")), 1)
+
+    def test_thinking_only_stop_restores_block_without_empty_answer(self):
+        self.server.parts = [{"message": {"thinking": "Фрагмент"}}, None, {"done": True}]
+        self.send()
+        self.wait(lambda: self.view.streaming and self.view.streaming.thoughts)
+        self.view.stop_response.click()
+        self.wait(self.view.line.isEnabled)
+        key = self.window.current
+        self.window.switch_chat(0)
+        self.wait(self.view.line.isEnabled)
+        self.assertIsNone(self.view.transcript.findChild(Answer))
+        self.window.switch_chat(key)
+        self.wait(self.view.line.isEnabled)
+        answer = self.view.transcript.findChild(Answer)
+        self.assertIsNone(answer.body)
+        self.assertEqual(answer.thoughts.toPlainText(), "Фрагмент")
+        self.assertEqual(self.view.transcript.findChild(QLabel, "note").text(), "Ответ остановлен.")
+
+    def test_all_chat_and_agent_fragments_stay_with_one_answer(self):
+        call = {"function": {"name": "run_agent", "arguments": {"task": "Проверка"}}}
+        rounds = iter([
+            [{"message": {"thinking": "Часть "}},
+             {"message": {"thinking": "1", "tool_calls": [call], "content": "Начинаю"}, "done": True}],
+            [{"message": {"thinking": "Часть 2", "content": "Отчёт"}, "done": True}],
+            [{"message": {"thinking": "Часть 3", "content": "Готово"}, "done": True}],
+        ])
+        stream = self.window.worker.stream
+
+        def scripted(*args, agent=False):
+            return stream._read(map(json.dumps, next(rounds)), agent=agent)
+
+        with patch.object(stream, "request", side_effect=scripted):
+            self.send()
+            self.wait(self.view.line.isEnabled)
+        expected = "Часть 1\n\nАгент\nЧасть 2\n\nЧасть 3"
+        self.assertEqual(self.view.transcript.findChild(Answer).thoughts.toPlainText(), expected)
+        core = self.window.worker.jarvis
+        turn, = core.history.load(core.chat_id)
+        self.assertEqual(turn.thinking, expected)
+        self.assertEqual(turn.answer, "Готово")
+        self.assertNotIn("Часть", str(core.conversation.messages))
+
     def test_stop_midstream_preserves_only_visible_text_and_next_message_works(self):
         self.first_chunk()
         self.view.stop_response.click()
@@ -286,7 +358,7 @@ class StreamWindowTest(unittest.TestCase):
         self.window.switch_chat(key)
         self.wait(self.view.line.isEnabled)
         self.assertEqual(self.view.findChild(Answer).body.toPlainText(), "При")
-        self.assertIsNone(self.view.findChild(Message, "thinking"))
+        self.assertEqual(self.view.findChild(Answer).thoughts.toPlainText(), "Тестовое поле")
         self.server.resume.set()
         self.send()
         self.wait(self.view.line.isEnabled)
@@ -298,6 +370,11 @@ class StreamWindowTest(unittest.TestCase):
         self.send()
         self.wait(self.view.line.isEnabled)
         self.assertIn("не вернула текст", self.view.findChild(Message, "error").toPlainText())
+        self.close_window()
+        self.start_window()
+        answer = self.view.transcript.findChild(Answer)
+        self.assertEqual(answer.thoughts.toPlainText(), "Начало")
+        self.assertEqual(answer.body.objectName(), "error")
         self.assertEqual(self.window.worker.jarvis._chat_turns, 0)
         self.server.parts = [{"message": {"content": "Готово"}, "done": True}]
         self.send()

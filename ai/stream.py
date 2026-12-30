@@ -15,19 +15,46 @@ class GenerationStopped(Exception):
         self.partial = partial
 
 
+class ThinkingBuffer:
+    """Текст блока «Рассуждения» за один ответ, включая шаги инструментов."""
+
+    def __init__(self):
+        self._parts = []
+
+    def clear(self):
+        self._parts.clear()
+
+    def add(self, text, *, agent, first=True):
+        prefix = ""
+        if first:
+            if self._parts:
+                prefix = "\n\n"
+            if agent:
+                prefix += "Агент\n"
+        fragment = prefix + text
+        self._parts.append(fragment)
+        return fragment
+
+    def take(self):
+        text = "".join(self._parts)
+        self._parts.clear()
+        return text if text.strip() else ""
+
+
 class OllamaStream:
     def __init__(self, delta):
         self.delta = delta
         self._lock = threading.Lock()
         self._socket = None
         self.cancelled = threading.Event()
+        self.thinking = ThinkingBuffer()
         self.reset()
 
     def reset(self):
         # Вызывается до передачи следующего сообщения рабочему потоку.
         self.cancelled.clear()
         self._partial = []
-        self._had_thinking = False
+        self.thinking.clear()
 
     def cancel(self):
         self.cancelled.set()
@@ -80,15 +107,10 @@ class OllamaStream:
                 raise RuntimeError(f"Ollama: {part['error']}")
             message = part.get("message") or {}
             thought = message.get("thinking")
-            if thought:
-                prefix = ""
-                if not thinking:
-                    prefix = "\n\n" if self._had_thinking else ""
-                    if agent:
-                        prefix += "Агент\n"
-                    self._had_thinking = True
+            if isinstance(thought, str) and thought:
+                fragment = self.thinking.add(thought, agent=agent, first=not thinking)
                 thinking.append(thought)
-                self.delta("thinking", prefix + thought)
+                self.delta("thinking", fragment)
             text = message.get("content")
             if text:
                 content.append(text)

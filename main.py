@@ -83,6 +83,9 @@ def main():
             try:
                 jarvis.open_chat(int(command.removeprefix("открой чат ")))
                 for role, text in jarvis.transcript:
+                    if role == "thinking":
+                        print(f"[Рассуждения]\n{text}")
+                        continue
                     if role == "images":
                         print(f"[Изображений в сообщении — {len(text)}]")
                         continue

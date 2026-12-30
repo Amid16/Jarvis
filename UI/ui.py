@@ -301,26 +301,34 @@ class Message(QTextBrowser):
 class Answer(QWidget):
     """Один блок на весь ответ, от первого фрагмента до итогового Markdown."""
 
-    def __init__(self, view):
+    def __init__(self, view, *, thinking=""):
         super().__init__(view.transcript)
         self.view = view
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.column = layout(self, gap=5)
         self.thoughts = None
         self.body = None
+        if thinking:
+            self._create_thoughts(thinking, opened=False)
+
+    def _create_thoughts(self, text, *, opened):
+        self.thoughts = Message(self, "thinking", text, self.view.theme)
+        toggle = self.view.button("down" if opened else "right", "Показать или скрыть рассуждения",
+                                  "Рассуждения", "thoughts", 14, "muted")
+        toggle.setCheckable(True)
+        toggle.setChecked(opened)
+        self.thoughts.setVisible(opened)
+        toggle.setFixedHeight(29)
+        toggle.toggled.connect(self.thoughts.setVisible)
+        toggle.toggled.connect(lambda expanded: self.view.theme.bind(
+            toggle, "down" if expanded else "right", "muted"))
+        self.column.insertWidget(0, toggle, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.column.insertWidget(1, self.thoughts)
 
     def add_delta(self, kind, text):
         if kind == "thinking":
             if self.thoughts is None:
-                self.thoughts = Message(self, "thinking", "", self.view.theme)
-                toggle = self.view.button("down", "Показать или скрыть рассуждения", "Рассуждения", "thoughts", 14, "muted")
-                toggle.setCheckable(True)
-                toggle.setChecked(True)
-                toggle.setFixedHeight(29)
-                toggle.toggled.connect(self.thoughts.setVisible)
-                toggle.toggled.connect(lambda opened: self.view.theme.bind(toggle, "down" if opened else "right", "muted"))
-                self.column.insertWidget(0, toggle, alignment=Qt.AlignmentFlag.AlignLeft)
-                self.column.insertWidget(1, self.thoughts)
+                self._create_thoughts("", opened=True)
             self.thoughts.add_delta(text)
         elif kind == "reset":
             if self.body:
@@ -868,8 +876,21 @@ class ChatView(QWidget):
             self.older_button = None
 
         offset = 1 if start else 0
-        for index, (role, text) in enumerate(self._earlier[start:], offset):
-            self.messages.insertWidget(index, self._message_widget(role, text))
+        # Ответ и его рассуждения остаются одним виджетом. При остановке
+        # до первого слова после рассуждений сразу идёт пометка об остановке.
+        pending = None
+        for role, text in self._earlier[start:]:
+            if role == "thinking":
+                pending = widget = Answer(self, thinking=text)
+            elif pending is not None and role in ("assistant", "error"):
+                pending.finish(role, text)
+                pending = None
+                continue
+            else:
+                pending = None
+                widget = self._message_widget(role, text)
+            self.messages.insertWidget(offset, widget)
+            offset += 1
         del self._earlier[start:]
 
     def _load_earlier(self):

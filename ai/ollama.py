@@ -20,7 +20,7 @@ from config import (
 from ai.action_context import ActionContext
 from ai.provider import AIProvider
 from ai.prompts.loader import load_prompt
-from ai.stream import GenerationStopped, OllamaStream
+from ai.stream import GenerationStopped, OllamaStream, ThinkingBuffer
 from ai.tool_schemas import BROWSER_TOOL, RUN_AGENT_TOOL, SEARCH_MEMORY_TOOL, TOOLS, WEB_SEARCH_TOOL
 from core.events import emit
 from tools.browser import BrowserStopped, BrowserUnavailable
@@ -127,6 +127,7 @@ class OllamaProvider(AIProvider):
             browser.vision = getattr(config, "BROWSER_SCREENSHOTS", False)
         self.read_tab = False
         self.stream = stream
+        self.thinking = stream.thinking if stream is not None else ThinkingBuffer()
 
     def _check_stop(self):
         if self.stream is not None:
@@ -138,6 +139,7 @@ class OllamaProvider(AIProvider):
         allow_overwrite: bool = False,
     ) -> str:
         """Чат ищет в сети и памяти, в режиме окна также управляет браузером."""
+        self.thinking.clear()
         actions = actions or ActionContext()
         working_messages = list(messages)
         tools = [WEB_SEARCH_TOOL, RUN_AGENT_TOOL]
@@ -508,6 +510,9 @@ class OllamaProvider(AIProvider):
             )
             with urllib.request.urlopen(request, timeout=OLLAMA_TIMEOUT) as response:
                 result = json.loads(response.read().decode("utf-8"))
+            thought = result["message"].get("thinking")
+            if isinstance(thought, str) and thought:
+                self.thinking.add(thought, agent=agent)
 
         self._report_usage(model, result, num_ctx)
 
