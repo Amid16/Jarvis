@@ -96,6 +96,32 @@ const point = el => {
     }
     return null;
 };
+// Для прокрутки и подсказок модели выбираем одну и ту же панель.
+const scrollTargets = () => {
+    const modal = dialog(), root = modal || document.body;
+    const result = {}, area = {up:0, down:0};
+    const consider = (el, size) => {
+        if (el.scrollTop > 0 && size > area.up) {
+            area.up = size; result.up = el;
+        }
+        if (el.scrollTop + el.clientHeight < el.scrollHeight-1 && size > area.down) {
+            area.down = size; result.down = el;
+        }
+    };
+    if (!modal && document.scrollingElement) consider(document.scrollingElement, innerWidth*innerHeight/3);
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    do {
+        const el = walker.currentNode;
+        if (el.clientHeight < 60 || el.scrollHeight <= el.clientHeight ||
+            !/auto|scroll/.test(getComputedStyle(el).overflowY) || !visible(el) ||
+            el.closest('textarea,[contenteditable],[inert],[aria-hidden=true]')) continue;
+        const r = el.getBoundingClientRect();
+        const size = (Math.min(innerHeight,r.bottom)-Math.max(0,r.top)) *
+                     (Math.min(innerWidth,r.right)-Math.max(0,r.left));
+        consider(el, size);
+    } while (walker.nextNode());
+    return result;
+};
 """
 
 _FIND = r"""
@@ -145,9 +171,14 @@ const add = el => {
     nodes[id] = new WeakRef(el);
     elements.push({id, ...info, pos});
 };
+// После focus выбранная кнопка не должна потеряться среди первых 30 элементов.
+const focused = globalThis.jarvisFocused?.deref();
+globalThis.jarvisFocused = null;
+if (focused && root.contains(focused) && focused.matches(controls)) add(focused);
 // Не даём длинному ряду цифровых кнопок вытеснить навигацию в конце страницы.
 const numbers = [];
 for (const el of root.querySelectorAll(controls)) {
+    if (el === focused) continue;
     if (el.matches('button,a,[role=button],[role=tab]') && /^\s*\d+\s*$/.test(el.textContent)) {
         numbers.push(el);
         continue;
@@ -183,10 +214,51 @@ for (const el of numbers) {
 const capture = args[1] && !Array.from(document.querySelectorAll(
     'input,textarea,select,[contenteditable],iframe,embed,object'
 )).some(el => visible(el) && (!el.matches('input,textarea') || !!el.value));
+const scroll = scrollTargets();
 return {text:text.trim(), elements, truncated, capture, title:clipped(document.title,120),
     scope:modal ? 'dialog' : 'viewport', text_truncated:text.length >= 2500,
-    can_scroll_up:scrollY > 0, can_scroll_down:scrollY+innerHeight < document.documentElement.scrollHeight-1,
+    can_scroll_up:!!scroll.up, can_scroll_down:!!scroll.down,
     link_count:document.querySelectorAll('a[href]').length};
+"""
+
+_OUTLINE = r"""
+if (needsUser() || !document.body) return {login:true};
+const root = dialog() || document.body;
+const offset = args[0], outline = [];
+const refs = globalThis.jarvisOutline = new Map();
+let index = 0;
+const selector = controls + ',h1,h2,h3,h4,h5,h6,[role=heading]';
+for (const el of root.querySelectorAll(selector)) {
+    if (!el.getClientRects().length ||
+        el.closest('[contenteditable],[role=textbox] *,[hidden],textarea,select,iframe,object,embed') ||
+        el.querySelector('textarea,[contenteditable],[role=textbox]')) continue;
+    const info = describe(el);
+    if (!info) continue;
+    const heading = el.matches('h1,h2,h3,h4,h5,h6,[role=heading]');
+    if (++index <= offset) continue;
+    if (outline.length === 32) return {outline, next_offset:index-1};
+    refs.set(index, {node:new WeakRef(el), label:info.label, root:new WeakRef(root)});
+    outline.push({item:index, kind:heading ? 'heading' : info.kind, label:info.label,
+                  ...(info.context ? {context:info.context} : {})});
+}
+return {outline};
+"""
+
+_FOCUS = r"""
+const entry = globalThis.jarvisOutline?.get(args[0]);
+const el = entry?.node.deref();
+if (!el || needsUser() || entry.root.deref() !== (dialog() || document.body) ||
+    describe(el)?.label !== entry.label) return false;
+globalThis.jarvisFocused = entry.node;
+el.scrollIntoView({block:'center', inline:'nearest', behavior:'instant'});
+return true;
+"""
+
+_SCROLL = r"""
+if (needsUser() || !document.body) return false;
+const down = args[0], target = scrollTargets()[down ? 'down' : 'up'];
+if (target) target.scrollBy({top:target.clientHeight * (down ? 0.8 : -0.8), behavior:'instant'});
+return true;
 """
 
 _ARTICLE = r"""
@@ -194,18 +266,24 @@ _ARTICLE = r"""
 // текстовые узлы: innerText всего документа захватил бы и редакторы.
 if (needsUser() || !document.body) return {login:true};
 const root = dialog() || document.body;
-let block = null, text = '';
+const start = args[0] ?? 0, limit = args.length ? 4000 : 48000;
+let block = null, text = '', skipped = 0;
 for (const node of pageText(root)) {
     const el = node.parentElement;
     if (!shown(el) || !el.getClientRects().length ||
         el.closest('nav,footer,form,button,[role=button],[role=navigation],[role=textbox],iframe,object,embed')) continue;
     const part = el.closest('h1,h2,h3,h4,h5,li,p,tr,pre,div,section,article');
-    if (block !== part) text += '\n';
+    const piece = (block !== part ? '\n' : '') + node.data;
     block = part;
-    text += node.data.slice(0, 48001);
-    if (text.length > 48000) break;
+    const from = Math.max(0, start-skipped);
+    skipped += piece.length;
+    if (from >= piece.length) continue;
+    text += piece.slice(from, from + limit + 1 - text.length);
+    if (text.length > limit) break;
 }
-return {text:text.slice(0,48000), truncated:text.length > 48000};
+// Не разделяем пару UTF-16 между соседними порциями.
+const end = text.length > limit && /[\uD800-\uDBFF]/.test(text[limit-1]) ? limit-1 : limit;
+return {text:text.slice(0,end), truncated:text.length > end};
 """
 
 _ACT = r"""
@@ -246,7 +324,9 @@ _SCRIPTS = {
     "find": _FIND,
     "act": _ACT,
     "settled": "return !!globalThis.jarvisChanged && performance.now()-globalThis.jarvisChanged > 180;",
-    "scroll": "window.scrollBy({top:innerHeight * (args[0] ? 0.8 : -0.8), behavior:'instant'}); return true;",
+    "scroll": _SCROLL,
+    "outline": _OUTLINE,
+    "focus": _FOCUS,
 }
 
 

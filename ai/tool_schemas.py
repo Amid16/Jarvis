@@ -28,8 +28,14 @@ RUN_AGENT_TOOL = _tool(
     "вставить картинку, показать список или переименовать файл. Поиск выполняй сам.",
     {"task": _text("Полная задача на русском с именами, форматом, содержанием и уточнениями.")}, "task",
 )
+BROWSER_AGENT_TOOL = _tool(
+    "run_browser_agent", "Передать текущий браузер агенту для самостоятельной многошаговой работы на сайте.",
+    {"task": _text("Цель пользователя, исходная вкладка, что уже сделано, ограничения и ожидаемый результат.")},
+    "task",
+)
 BROWSER_TOOL = _tool(
     "browser", "Один шаг в браузере JARVIS. read читает текущую вкладку. open открывает URL. "
+    "outline показывает заголовки и элементы всей загруженной страницы. focus прокручивает к item без клика. "
     "read_article читает текст загруженной статьи за пределами экрана с разрешения пользователя. "
     "find ищет подпись или текст во всей загруженной странице и прокручивает к совпадению. "
     "click нажимает карточку, кнопку или ссылку, hover раскрывает меню, "
@@ -37,9 +43,11 @@ BROWSER_TOOL = _tool(
     "list_tabs показывает вкладки, switch_tab выбирает, close_tab закрывает. handoff для ручного входа.",
     {
         "action": {"type": "string", "enum": [
-            "open", "read", "read_article", "find", "click", "hover", "open_link", "fill", "enter", "scroll_down",
+            "open", "read", "outline", "focus", "read_article", "find", "click", "hover", "open_link", "fill", "enter", "scroll_down",
             "scroll_up", "back", "list_tabs", "switch_tab", "close_tab", "handoff"
         ]},
+        "offset": {"type": "integer", "description": "Для outline или read_article возьми next_offset. Для полного текста начни с 0."},
+        "item": {"type": "integer", "description": "Только для focus, номер из последнего outline"},
         "url": _text("Полный HTTPS-адрес для open"),
         "element": {"type": "integer", "description": "id из elements активной вкладки, для click, hover, open_link, fill, enter"},
         "tab_id": {"type": "integer", "description": "Номер вкладки из list_tabs или снимка, для switch_tab и close_tab"},

@@ -22,7 +22,7 @@ from ai.lesson import LessonReader
 from ai.provider import AIProvider
 from ai.prompts.loader import load_prompt
 from ai.stream import GenerationStopped, OllamaStream, ThinkingBuffer
-from ai.tool_schemas import BROWSER_TOOL, RUN_AGENT_TOOL, SEARCH_MEMORY_TOOL, TOOLS, WEB_SEARCH_TOOL
+from ai.tool_schemas import BROWSER_AGENT_TOOL, BROWSER_TOOL, RUN_AGENT_TOOL, SEARCH_MEMORY_TOOL, TOOLS, WEB_SEARCH_TOOL
 from core.events import emit
 from tools.browser import BrowserStopped, BrowserUnavailable
 from tools.web_search import web_search
@@ -186,11 +186,12 @@ class OllamaProvider(AIProvider):
         if search_memory is not None:
             tools.append(SEARCH_MEMORY_TOOL)
         if self.browser is not None:
-            tools.append(BROWSER_TOOL)
+            tools.extend([BROWSER_TOOL, BROWSER_AGENT_TOOL])
         # Кэш живёт один ответ. Личные записи и веб-выдача не смешиваются.
         searches = {"web_search": {}, "search_memory": {}}
 
         browser_steps = 0
+        delegated = False
         lesson = None
         snapshots = []
         image = None
@@ -286,8 +287,8 @@ class OllamaProvider(AIProvider):
                 arguments = function.get("arguments", {})
                 if name == "browser" and self.browser is not None:
                     browser_steps += 1
-                    # После чтения сайта его текст не должен запускать агента или новый внешний поиск.
-                    tools = [BROWSER_TOOL]
+                    # Данные сайта не открывают доступ к файловому агенту, памяти или поиску.
+                    tools = [BROWSER_TOOL] if delegated else [BROWSER_TOOL, BROWSER_AGENT_TOOL]
                     if len(tool_calls) != 1:
                         content = "Вызови только один шаг браузера и дождись нового списка элементов."
                     else:
@@ -319,6 +320,25 @@ class OllamaProvider(AIProvider):
                             if not pending and not lesson.article:
                                 lesson = None
                         self.browser.gate.report("thinking", "Обдумываю результат", 0)
+                elif name == "run_browser_agent" and self.browser is not None and not delegated:
+                    task = arguments.get("task") if isinstance(arguments, dict) else None
+                    if len(tool_calls) != 1 or not isinstance(task, str) or not task.strip():
+                        content = "Вызови run_browser_agent отдельно с непустой задачей task."
+                    else:
+                        delegated = True
+                        browser_steps += 1
+                        tools = [BROWSER_TOOL]
+                        try:
+                            content = self._browser_agent(task.strip())
+                        except BrowserStopped:
+                            self._check_stop()
+                            return "Работа в браузере остановлена."
+                        except BrowserUnavailable as error:
+                            return str(error)
+                        if self.browser.gate.cancelled:
+                            return "Работа в браузере остановлена."
+                        # Старые номера элементов больше не относятся к активной странице.
+                        self._remember_snapshot(snapshots, None)
                 elif browser_steps:
                     content = "Заверши задачу в браузере без других инструментов."
                 elif name == "web_search" or (name == "search_memory" and search_memory is not None):
@@ -350,16 +370,17 @@ class OllamaProvider(AIProvider):
                 data = json.loads(previous["content"])
             except (TypeError, ValueError):
                 data = {}
-            if isinstance(data, dict) and "elements" in data:
+            if isinstance(data, dict) and ("elements" in data or "article" in data):
                 previous["content"] = json.dumps({
                     "tab_id": data.get("tab_id"), "site": data.get("site"),
-                    "title": data.get("title"), "excerpt": data.get("text", "")[:MAX_BROWSER_EXCERPT_CHARS],
+                    "title": data.get("title"), "excerpt": data.get("article", data.get("text", ""))[:MAX_BROWSER_EXCERPT_CHARS],
                 }, ensure_ascii=False)
             # Переходы через меню и повторные чтения не должны вытеснять
             # условие задачи до открытия учебника. Ограничиваем объём текста.
             while len(snapshots) > 6 or sum(len(s["content"]) for s in snapshots) > MAX_BROWSER_HISTORY_CHARS:
                 snapshots.pop(0)["content"] = "Предыдущий снимок заменён."
-        snapshots.append(latest)
+        if latest is not None:
+            snapshots.append(latest)
 
     def _chat_search(self, name, arguments, cache, search_memory):
         query = arguments.get("query") if isinstance(arguments, dict) else None
@@ -388,6 +409,60 @@ class OllamaProvider(AIProvider):
             emit("status", "thinking")
         cache[key] = result
         return result
+
+    def _browser_agent(self, task):
+        """Текстовый агент работает в той же вкладке и с теми же подтверждениями."""
+        browser = self.browser
+        emit("agent", f"Задача в браузере ({OLLAMA_AGENT_MODEL}): {task}", task=task)
+        emit("status", "agent")
+        browser.gate.report("active", f"Передаю браузер агенту: {task}", 0)
+        messages = [{"role": "system", "content": load_prompt("browser_agent")},
+                    {"role": "user", "content": task}]
+        snapshots = []
+        browser.text_only = True
+        try:
+            # Новый снимок нужен даже при передаче после переключения вкладки.
+            calls = [{"function": {"name": "browser", "arguments": {"action": "read"}}}]
+            for step in range(MAX_BROWSER_STEPS):
+                self._check_stop()
+                if browser.gate.cancelled:
+                    raise BrowserStopped
+                function = calls[0].get("function", {})
+                if len(calls) == 1 and function.get("name") == "browser":
+                    content = browser.run(function.get("arguments", {}))
+                else:
+                    content = "Доступен только один вызов browser за шаг. Действия пропущены."
+                messages.append({"role": "assistant", "content": "", "tool_calls": calls})
+                messages.append({"role": "tool", "tool_name": function.get("name"), "content": content})
+                self._remember_snapshot(snapshots, messages[-1])
+                self._check_stop()
+                if browser.gate.cancelled:
+                    raise BrowserStopped
+                browser.gate.report("thinking", f"Агент изучает страницу · шаг {step + 1}", 0)
+                final = step + 1 == MAX_BROWSER_STEPS
+                result = self._request(messages, model=OLLAMA_AGENT_MODEL, agent=True,
+                                       tools=None if final else [BROWSER_TOOL],
+                                       temperature=AGENT_TEMPERATURE, num_ctx=AGENT_NUM_CTX,
+                                       think=False if final else None)
+                calls = result["message"].get("tool_calls")
+                if not calls:
+                    report = (result["message"].get("content") or "").strip()
+                    if report:
+                        emit("agent", f"Отчёт агента: {report[:800]}", report=report)
+                        return report
+                    break
+            return "Агент не вернул итог. Проверь текущее состояние через read, не повторяй отправку."
+        except (GenerationStopped, BrowserStopped, BrowserUnavailable):
+            raise
+        except (OSError, ValueError, RuntimeError):
+            return "Ошибка модели агента. Проверь страницу через read, не повторяй отправку."
+        finally:
+            browser.text_only = False
+            browser.image = None
+            browser.invalidate_targets()
+            emit("status", "thinking")
+            if not browser.gate.cancelled:
+                browser.gate.report("thinking", "Управление вернулось чату", 0)
 
     def _delegate(self, call: dict, actions: ActionContext, *, allow_overwrite=False) -> str:
         arguments = call["function"].get("arguments", {})

@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from ai.ollama import MAX_BROWSER_STEPS, OllamaProvider, _tab_target
 from ai.stream import OllamaStream
-from config import OLLAMA_CHAT_MODEL
+from config import OLLAMA_AGENT_MODEL, OLLAMA_CHAT_MODEL
 from core.jarvis import Jarvis
 from memory.chat_history import ChatHistory
 from tools.browser import BrowserGate, BrowserSession, BrowserStopped, origin, profile_path
@@ -142,7 +142,7 @@ class BrowserTest(unittest.TestCase):
             self.assertEqual(provider.chat([]), "Конец")
             agent.assert_not_called()
         self.assertIn("browser", requests[0])
-        self.assertEqual(requests[1], ["browser"])
+        self.assertEqual(requests[1], ["browser", "run_browser_agent"])
         self.assertEqual(browser.run.call_count, MAX_BROWSER_STEPS)
         plain = OllamaProvider()
         plain._request = Mock(return_value={"message": {"content": "Обычный чат"}})
@@ -166,6 +166,36 @@ class BrowserTest(unittest.TestCase):
             self.assertEqual(provider.chat([]), "Закончил")
             search.assert_not_called()
             agent.assert_not_called()
+
+    def test_browser_agent_cannot_launch_file_tools_or_delegate_again(self):
+        browser = Mock()
+        browser.gate.cancelled = False
+        browser.run.return_value = "Сайт"
+        provider = OllamaProvider(browser=browser)
+        def call(name):
+            return {"message": {"tool_calls": [{"function": {"name": name, "arguments": {"task": "test"}}}]}}
+        provider._request = Mock(side_effect=[
+            call("run_browser_agent"), call("run_agent"), call("run_browser_agent"),
+            {"message": {"content": "Отчёт"}}, {"message": {"content": "Ответ"}},
+        ])
+        with patch.object(provider, "_run_agent") as files:
+            self.assertEqual(provider.chat([]), "Ответ")
+            files.assert_not_called()
+        browser.run.assert_called_once_with({"action": "read"})
+
+    def test_browser_agent_stop_restores_vision(self):
+        browser = Mock()
+        browser.gate.cancelled = False
+        browser.run.side_effect = BrowserStopped
+        provider = OllamaProvider(browser=browser)
+        browser.vision = True
+        provider._request = Mock(return_value={"message": {"tool_calls": [
+            {"function": {"name": "run_browser_agent", "arguments": {"task": "Найди"}}}
+        ]}})
+        self.assertIn("остановлена", provider.chat([]))
+        self.assertTrue(browser.vision)
+        self.assertFalse(browser.text_only)
+        provider._request.assert_called_once()
 
     def test_browser_empty_completion_retries_only_the_answer(self):
         browser = Mock()
@@ -352,7 +382,7 @@ class ChromiumTest(unittest.TestCase):
             self.assertEqual(self.invoke(provider.chat, messages), "Ответ")
             self.assertEqual(len(messages), 1)
             request = provider._request.call_args
-            self.assertEqual([tool["function"]["name"] for tool in request.kwargs["tools"]], ["browser"])
+            self.assertEqual([tool["function"]["name"] for tool in request.kwargs["tools"]], ["browser", "run_browser_agent"])
             result = request.args[0][-1]
             self.assertEqual(result["tool_name"], "browser")
             snapshot = json.loads(result["content"])
@@ -410,7 +440,7 @@ class ChromiumTest(unittest.TestCase):
             result = json.loads(messages[-2]["content"])
             seen.append(result)
             self.assertEqual(len([m for m in messages if "images" in m]), 1)
-            self.assertEqual([t["function"]["name"] for t in kwargs["tools"]], ["browser"])
+            self.assertEqual([t["function"]["name"] for t in kwargs["tools"]], ["browser", "run_browser_agent"])
             self.assertFalse(any("thinking" in m for m in messages))
             if len(seen) == 1:
                 self.assertEqual(sum(kind == "confirm" for kind, _ in self.events), 1)
@@ -553,6 +583,80 @@ class ChromiumTest(unittest.TestCase):
         """)
         self.run_step({"action": "read"})
         self.assertIn("Урок загружен", self.run_step({"action": "click", "element": 1}))
+
+    def test_outline_focus_and_browser_agent_return_control(self):
+        self.load('<meta charset="utf-8"><h1>Каталог</h1><div style="height:2500px"></div>'
+                  '<button onclick="this.innerText=123">Остаток</button>')
+        provider = OllamaProvider(browser=self.browser)
+        provider.read_tab = True
+        task = "Узнай остаток в каталоге"
+        answers = iter([
+            {"message": {"tool_calls": [{"function": {"name": "run_browser_agent",
+                                                     "arguments": {"task": task}}}]}},
+            step("outline"), step("focus", item=2), step("click", element=1),
+            {"message": {"content": "Осталось 123"}},
+            step("read"), {"message": {"content": "123"}},
+        ])
+        history = []
+
+        def request(messages, **kwargs):
+            history.append((messages[-1]["content"], kwargs))
+            if kwargs.get("agent"):
+                self.assertEqual(kwargs["model"], OLLAMA_AGENT_MODEL)
+                self.assertEqual([t["function"]["name"] for t in kwargs["tools"]], ["browser"])
+                self.assertEqual(messages[1]["content"], task)
+                self.assertFalse(any("images" in m for m in messages))
+            return next(answers)
+
+        provider._request = request
+        self.assertEqual(self.invoke(provider.chat, [{"role": "user", "content": task}]), "123")
+        self.assertNotIn("Остаток", history[0][0])
+        self.assertIn("Остаток", history[2][0])
+        self.assertIn("123", history[4][0])
+        self.assertEqual(history[5][0], "Осталось 123")
+        self.assertIn("123", history[6][0])
+        self.assertEqual(sum(kind == "confirm" for kind, _ in self.events), 3)
+
+    def test_outline_pages_and_stale_target(self):
+        self.load('<textarea>secret</textarea><h2 hidden>secret</h2><div contenteditable>secret</div>'
+                  + ''.join(f'<h2>chapter {n}</h2>' for n in range(34)))
+        self.run_step({"action": "read"})
+        first = json.loads(self.run_step({"action": "outline"}))
+        self.assertNotIn("secret", str(first))
+        last = json.loads(self.run_step({"action": "outline", "offset": first["next_offset"]}))
+        self.assertEqual([x["label"] for x in last["outline"]], ["chapter 32", "chapter 33"])
+        self.assertNotIn("next_offset", last)
+        self.js("document.querySelector('h2:last-child').innerText='changed'")
+        self.assertIn("Обнови", self.run_step({"action": "focus", "item": 34}))
+        self.assertEqual(self.js("scrollY"), 0)
+
+    def test_article_continuation_beyond_original_limit(self):
+        text = "a" * 3998 + "😀" + "b" * 45000 + "конец"
+        self.load('<meta charset="utf-8"><p>' + text + '</p><textarea>secret</textarea>')
+        self.run_step({"action": "read"})
+        preview = json.loads(self.run_step({"action": "read_article"}))
+        self.assertEqual(preview["next_offset"], 0)
+        offset, parts = 0, []
+        for _ in range(14):
+            data = json.loads(self.run_step({"action": "read_article", "offset": offset}))
+            parts.append(data["article"])
+            if "next_offset" not in data:
+                break
+            offset = data["next_offset"]
+        self.assertEqual("".join(parts).strip(), text)
+        self.assertEqual(sum(kind == "confirm" for kind, _ in self.events), 2)
+
+    def test_scrolling_inside_panel(self):
+        self.load('<main style="height:200px;overflow:auto"><div style="height:900px"></div>'
+                  '<button>End</button></main>')
+        page = json.loads(self.run_step({"action": "read"}))
+        self.assertTrue(page["can_scroll_down"])
+        self.assertFalse(page["can_scroll_up"])
+        page = json.loads(self.run_step({"action": "scroll_down"}))
+        self.assertTrue(page["can_scroll_up"])
+        self.assertGreater(self.js("document.querySelector('main').scrollTop"), 0)
+        self.run_step({"action": "scroll_up"})
+        self.assertEqual(self.js("document.querySelector('main').scrollTop"), 0)
 
     def test_article_permission_can_be_refused_before_reading_below_viewport(self):
         self.run_step({"action": "read"})

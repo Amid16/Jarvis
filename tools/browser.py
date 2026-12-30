@@ -116,8 +116,11 @@ class BrowserSession:
         self.gate = gate
         self.call = call
         self.allowed = set()
+        self.extended = set()
+        self.outline_page = None
         self.known_tabs = set()
         self.vision = False
+        self.text_only = False
         self.image = None
         self.targets = {}
         self.source = None
@@ -125,13 +128,15 @@ class BrowserSession:
     def open_manual(self):
         self.call("show")
 
-    def _clear_targets(self):
+    def invalidate_targets(self):
+        self.outline_page = None
         self.source = None
         self.targets.clear()
 
     def finish_turn(self):
-        self._clear_targets()
+        self.invalidate_targets()
         self.allowed.clear()
+        self.extended.clear()
         self.known_tabs.clear()
         self.image = None
 
@@ -155,7 +160,7 @@ class BrowserSession:
     def _permission(self, site):
         data = ("текст, элементы и снимки видимой области вкладки"
                 if self.vision else "текст и элементы страницы")
-        return f"Передавать модели {data} на {site} до конца ответа?"
+        return f"Передавать чату и браузерному агенту {data} на {site} до конца ответа?"
 
     def _grant(self, page):
         self.gate.check()
@@ -170,7 +175,7 @@ class BrowserSession:
         return site
 
     def _read(self, page, query="", *, missed=""):
-        self._clear_targets()
+        self.invalidate_targets()
         if page[2] in ("", "about:blank"):
             self.known_tabs.add(page[0])
             return json.dumps({"tab_id": page[0], "text": "Пустая вкладка. Вызови open или list_tabs."},
@@ -179,7 +184,7 @@ class BrowserSession:
         self._progress(f"Читаю страницу · {site}")
         deadline = time.monotonic() + 3
         while True:
-            data = self.call("read", page, query, self.vision, time.monotonic() >= deadline)
+            data = self.call("read", page, query, self.vision and not self.text_only, time.monotonic() >= deadline)
             if not data or not data.get("waiting"):
                 break
             if time.monotonic() >= deadline:
@@ -215,20 +220,45 @@ class BrowserSession:
             self.image = image
         return result
 
-    def _article(self, page, site):
+    def _extended_read(self, page, site, action, offset):
         if page != self.source:
             return "Вкладка изменилась. Сначала вызови read."
-        self.gate.wait(f"Прочитать текст всей загруженной страницы на {site}, включая часть за пределами "
-                       "экрана? В модель попадёт текст или выдержки из длинной статьи.")
-        self._progress(f"Читаю текст статьи · {site}")
-        data = self.call("article", page)
+        if offset is not None and (type(offset) is not int or not 0 <= offset <= 2**31-1):
+            return "Укажи целое неотрицательное смещение offset из next_offset."
+        outline = action == "outline"
+        permission = (page, action)
+        if permission not in self.extended:
+            what = "заголовки и подписи элементов" if outline else "текст"
+            self.gate.wait(f"Разрешить читать {what} всей загруженной страницы на {site}, "
+                           "включая части за пределами экрана, до конца ответа?")
+            if self._page() != page:
+                raise _Takeover
+            self.extended.add(permission)
+        if outline:
+            self._progress(f"Смотрю структуру страницы · {site}")
+            data = self.call("outline", page, offset or 0)
+        else:
+            self._progress(f"Читаю текст статьи · {site}")
+            data = self.call("article", page) if offset is None else self.call("article", page, offset)
         self.gate.check()
         if not data or data.get("login") or self._page() != page:
             raise _Takeover
-        text = article_excerpt(data["text"])
         self.targets.clear()
-        return json.dumps({"tab_id": page[0], "site": site, "article": text,
-                           "truncated": data["truncated"] or "[…]" in text}, ensure_ascii=False)
+        result = {"tab_id": page[0], "site": site}
+        if outline:
+            self.outline_page = page
+            result.update(data)
+        elif offset is None:
+            text = article_excerpt(data["text"])
+            result.update(article=text, truncated=data["truncated"] or "[…]" in text)
+            if result["truncated"]:
+                result["next_offset"] = 0  # Начало полного текста после обзора.
+        else:
+            text = data["text"]
+            result.update(article=text, offset=offset, truncated=data["truncated"])
+            if data["truncated"]:
+                result["next_offset"] = offset + len(text.encode("utf-16-le")) // 2
+        return json.dumps(result, ensure_ascii=False)
 
     def _tabs(self, action, args):
         if action == "list_tabs":
@@ -257,13 +287,13 @@ class BrowserSession:
                     self._progress(f"Закрываю вкладку №{tab_id}")
                     if self.call("close_tab", page):
                         self.known_tabs.discard(tab_id)
-                        self._clear_targets()
+                        self.invalidate_targets()
                         return f"Вкладка №{tab_id} закрыта. Вызови read для активной вкладки."
                     break
         else:
             self._progress(f"Переключаюсь на вкладку №{tab_id}")
             if self.call("switch_tab", tab_id):
-                self._clear_targets()
+                self.invalidate_targets()
                 page = self._page()
                 if page[0] == tab_id:
                     return self._read(page)
@@ -326,7 +356,7 @@ class BrowserSession:
         elif action in ("list_tabs", "switch_tab", "close_tab"):
             self.call("show")
             return self._tabs(action, args)
-        elif action in ("read", "read_article", "find", "click", "hover", "open_link", "fill", "enter",
+        elif action in ("read", "read_article", "outline", "focus", "find", "click", "hover", "open_link", "fill", "enter",
                         "scroll_down", "scroll_up", "back", "handoff"):
             if action == "handoff":
                 raise _Takeover
@@ -335,8 +365,17 @@ class BrowserSession:
             if action == "read":
                 return self._read(page)
             site = self._grant(page)
-            if action == "read_article":
-                return self._article(page, site)
+            if action in ("read_article", "outline"):
+                return self._extended_read(page, site, action, args.get("offset"))
+            if action == "focus":
+                item = args.get("item")
+                if page != self.outline_page or type(item) is not int or item < 1:
+                    return "Укажи item из outline текущей страницы."
+                self._progress(f"Перехожу к пункту {item} · {site}")
+                if not self.call("focus", page, item):
+                    return "Пункт изменился. Обнови outline."
+                time.sleep(0.2)
+                return self._read(page)
             if action == "find":
                 query = args.get("text")
                 if not isinstance(query, str) or not query.strip() or len(query) > 90:
@@ -388,7 +427,7 @@ class BrowserSession:
                 self.gate.check()
                 return self._step(args if isinstance(args, dict) else {})
             except _Takeover:
-                self._clear_targets()
+                self.invalidate_targets()
                 self.open_manual()
             while True:
                 self.gate.wait("Управляете вы. Войдите на сайте вручную, откройте нужную вкладку "
@@ -403,5 +442,5 @@ class BrowserSession:
             raise
         except Exception:
             # Исключения браузера могут содержать URL, содержимое и аргументы форм.
-            self._clear_targets()
+            self.invalidate_targets()
             return "Браузер не подтвердил действие. Проверь страницу через read, не повторяй отправку."
