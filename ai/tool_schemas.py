@@ -30,13 +30,14 @@ RUN_AGENT_TOOL = _tool(
 )
 BROWSER_TOOL = _tool(
     "browser", "Один шаг в браузере JARVIS. read читает текущую вкладку. open открывает URL. "
+    "read_article читает текст загруженной статьи за пределами экрана с разрешения пользователя. "
     "find ищет подпись или текст во всей загруженной странице и прокручивает к совпадению. "
     "click нажимает карточку, кнопку или ссылку, hover раскрывает меню, "
     "open_link открывает ссылку по id в новой вкладке. fill вводит текст, enter нажимает Enter. "
     "list_tabs показывает вкладки, switch_tab выбирает, close_tab закрывает. handoff для ручного входа.",
     {
         "action": {"type": "string", "enum": [
-            "open", "read", "find", "click", "hover", "open_link", "fill", "enter", "scroll_down",
+            "open", "read", "read_article", "find", "click", "hover", "open_link", "fill", "enter", "scroll_down",
             "scroll_up", "back", "list_tabs", "switch_tab", "close_tab", "handoff"
         ]},
         "url": _text("Полный HTTPS-адрес для open"),

@@ -3,6 +3,7 @@
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
@@ -11,6 +12,7 @@ from urllib.error import HTTPError
 from unittest.mock import Mock, patch
 
 from ai.ollama import MAX_BROWSER_STEPS, OllamaProvider, _tab_target
+from ai.stream import OllamaStream
 from config import OLLAMA_CHAT_MODEL
 from core.jarvis import Jarvis
 from memory.chat_history import ChatHistory
@@ -164,6 +166,71 @@ class BrowserTest(unittest.TestCase):
             self.assertEqual(provider.chat([]), "Закончил")
             search.assert_not_called()
             agent.assert_not_called()
+
+    def test_browser_empty_completion_retries_only_the_answer(self):
+        browser = Mock()
+        browser.gate.cancelled = False
+        browser.run.return_value = "Сведения страницы"
+        provider = OllamaProvider(browser=browser)
+        provider.read_tab = True
+        payloads = []
+        replies = iter([
+            {"message": {"thinking": "Тестовое поле", "content": ""}, "done_reason": "length"},
+            {"message": {"content": "Итог"}},
+        ])
+
+        def post(request, **kwargs):
+            payloads.append(json.loads(request.data))
+            response = Mock()
+            response.read.return_value = json.dumps(next(replies)).encode()
+            return nullcontext(response)
+
+        with patch("ai.ollama.urllib.request.urlopen", post):
+            answer = provider.chat([{"role": "user", "content": "Прочитай страницу"}])
+        self.assertEqual(answer, "Итог")
+        self.assertEqual(provider.thinking.take(), "Тестовое поле")
+        self.assertFalse(payloads[-1]["think"])
+        self.assertNotIn("tools", payloads[-1])
+        self.assertNotIn("Тестовое поле", str(payloads[-1]))
+        self.assertIn("Сведения страницы", str(payloads[-1]))
+        browser.run.assert_called_once_with({"action": "read"})
+
+    def test_tool_call_on_answer_retry_is_never_executed(self):
+        browser = Mock()
+        browser.gate.cancelled = False
+        browser.run.return_value = "Страница"
+        provider = OllamaProvider(browser=browser)
+        provider.read_tab = True
+        provider._request = Mock(side_effect=[
+            {"message": {"content": " ", "thinking": "Тест"}}, step("click", element=1)
+        ])
+        with self.assertRaisesRegex(RuntimeError, "пропущено"):
+            provider.chat([])
+        browser.run.assert_called_once()
+
+    def test_stream_retry_keeps_thinking_and_restarts_only_text_generation(self):
+        events = []
+        stream = OllamaStream(lambda *args: events.append(args))
+        browser = Mock()
+        browser.gate.cancelled = False
+        browser.run.return_value = "Текст страницы"
+        provider = OllamaProvider(browser=browser, stream=stream)
+        provider.read_tab = True
+        chunks = iter([
+            [{"message": {"thinking": "Тест"}, "done": True}],
+            [{"message": {"content": "Итог"}, "done": True}],
+        ])
+
+        def request(*args, **kwargs):
+            return stream._read(map(json.dumps, next(chunks)))
+
+        with patch.object(stream, "request", side_effect=request) as post:
+            self.assertEqual(provider.chat([]), "Итог")
+            self.assertIs(post.call_args.args[1]["think"], False)
+            self.assertNotIn("tools", post.call_args.args[1])
+        self.assertEqual(events, [("thinking", "Тест"), ("content", "Итог")])
+        self.assertEqual(provider.thinking.take(), "Тест")
+        browser.run.assert_called_once()
 
 
 @unittest.skipIf(QWebEngineView is None, "Нужен PyQt6-WebEngine")
@@ -379,6 +446,121 @@ class ChromiumTest(unittest.TestCase):
         self.assertIn("Справочник", page["text"])
         self.assertEqual([item["label"] for item in page["elements"]], ["Подробнее"])
         self.assertTrue(page["can_scroll_up"])
+
+    def test_lesson_reads_condition_and_long_chapter_without_model_navigation(self):
+        from UI.browser_view import WebTab
+        self.load("""
+            <button role="tab">Задачи</button>
+            <button role="tab" onclick="document.querySelector('section').hidden=true;
+                document.querySelector('#book').hidden=false">Материалы</button>
+            <section><div style="height:1400px"></div>
+              <a href="/task">Северный ветер <span>Зачтено</span></a>
+            </section>
+            <button id="book" hidden onclick="this.hidden=true;
+                document.querySelector('article').hidden=false">Учебник | Функции</button>
+            <article hidden>
+              <h1>Функции</h1><p>Начало главы</p>
+              <input value="закрытые данные"><div contenteditable>черновик</div>
+              <p hidden>скрытый текст</p>
+              <div id="long"></div><pre>temp = round(value)</pre>
+              <div id="tail"></div><p>Конец главы</p>
+            </article>
+            <script>
+              for (const id of ['long','tail']) document.getElementById(id).textContent='абзац '.repeat(1300);
+            </script>
+        """)
+        task = """
+            <header>Уведомление <button onclick="this.textContent='Ошибка'">Подробнее</button></header>
+            <div id="pager"></div>
+            <pre>Прошлая посылка</pre>
+            <div><h2>Северный ветер</h2><div>
+              <button onclick="document.querySelector('dialog').showModal()">Подробнее</button>
+              <button>Отправить</button>
+            </div></div>
+            <dialog><h2>Северный ветер</h2>Условие. Определите температуру.
+              Формат ввода. Число. Формат вывода. Ответ. Пример 1.</dialog>
+            <script>document.getElementById('pager').innerHTML =
+                Array.from({length:35}, (_,i) => '<button>'+i+'</button>').join('');</script>
+        """
+
+        def open_task(tab, url):
+            tab.setHtml(task, url)
+
+        provider = OllamaProvider(browser=self.browser)
+        provider.read_tab = True
+        provider._request = Mock(return_value={"message": {"content": "Готово"}})
+        message = {"role": "user", "content": 'Реши задачу «Северный ветер», используя только материалы урока.'}
+        with patch.object(WebTab, "setUrl", open_task):
+            self.assertEqual(self.invoke(provider.chat, [message]), "Готово")
+        provider._request.assert_called_once()
+        call = provider._request.call_args
+        self.assertIsNone(call.kwargs["tools"], self.events)
+        context = str(call.args[0])
+        for expected in ["Определите температуру", "Начало главы", "round(value)", "Конец главы"]:
+            self.assertIn(expected, context)
+        for excluded in ["Прошлая посылка", "черновик", "закрытые данные", "скрытый текст"]:
+            self.assertNotIn(excluded, context)
+        prompts = [text for kind, text in self.events if kind == "confirm"]
+        self.assertTrue(any("Подробнее" in s and "Северный ветер" in s for s in prompts))
+        self.assertFalse(any("Отправить" in s or "Уведомление" in s for s in prompts))
+        self.assertIn("всей загруженной страницы", prompts[-1])
+        self.assertEqual(self.page, self.pane.active())
+
+    def test_lesson_uses_history_for_a_card_without_href(self):
+        self.load("""
+            <section id="lesson">
+              <button>Задачи</button>
+              <button onclick="document.querySelector('#book').hidden=false">Материалы</button>
+              <button onclick="history.pushState({}, '', '/answer'); this.parentElement.hidden=true;
+                  document.querySelector('main').hidden=false">Северный ветер</button>
+              <button id="book" hidden onclick="this.parentElement.hidden=true;
+                  document.querySelector('article').hidden=false">Учебник</button>
+            </section>
+            <main hidden>Северный ветер
+              <button onclick="document.querySelector('p').hidden=false">Подробнее</button>
+              <p hidden>Формат ввода. Целое число. Формат вывода. Длина.</p>
+            </main>
+            <article hidden>Преобразование данных в строку</article>
+            <script>window.onpopstate = () => {
+               document.querySelector('main').hidden=true;
+               document.querySelector('#lesson').hidden=false;
+            };</script>
+        """)
+        provider = OllamaProvider(browser=self.browser)
+        provider.read_tab = True
+        provider._request = Mock(return_value={"message": {"content": "Готово"}})
+        message = {"role": "user", "content": 'Реши задачу "Северный ветер" по материалам.'}
+        self.invoke(provider.chat, [message])
+        context = str(provider._request.call_args.args[0])
+        self.assertIn("Преобразование данных", context, self.events)
+        self.assertIn("Длина", context)
+        self.assertIsNone(provider._request.call_args.kwargs["tools"])
+        self.assertEqual(sum("Возвращаюсь" in text for _, text in self.events), 1)
+
+    def test_button_with_changed_context_cannot_be_clicked(self):
+        self.load('<section><span>Задача</span><button onclick="window.hit=true">Подробнее</button></section>')
+        self.run_step({"action": "read"})
+        self.js("document.querySelector('span').innerText='Другой блок'")
+        self.assertIn("пропущено", self.run_step({"action": "click", "element": 1}))
+        self.assertFalse(self.js("!!window.hit"))
+
+    def test_loading_placeholder_after_url_change_is_not_returned_as_content(self):
+        self.load("""
+            <button onclick="history.pushState({}, '', '/lesson'); const box=document.querySelector('main');
+                box.setAttribute('aria-busy','true'); box.innerText='Загрузка';
+                setTimeout(()=>{box.innerText='Урок загружен'; box.removeAttribute('aria-busy')},800)">Урок</button>
+            <main></main>
+        """)
+        self.run_step({"action": "read"})
+        self.assertIn("Урок загружен", self.run_step({"action": "click", "element": 1}))
+
+    def test_article_permission_can_be_refused_before_reading_below_viewport(self):
+        self.run_step({"action": "read"})
+        self.gate.report = lambda *_: self.gate.respond("stop")
+        with patch.object(self.browser, "call", wraps=self.browser.call) as calls:
+            with self.assertRaises(BrowserStopped):
+                self.run_step({"action": "read_article"})
+        self.assertNotIn("article", [c.args[0] for c in calls.call_args_list])
 
     def test_missing_title_preserves_controls_and_does_not_repeat_find(self):
         self.load('<button>Другой раздел</button><input value="Личный текст">')

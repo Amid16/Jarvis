@@ -21,6 +21,28 @@ class _Takeover(Exception):
     """Пропустить запланированное действие и передать окно пользователю."""
 
 
+def article_excerpt(text, limit=5600):
+    """В длинном учебнике сохраняем примеры из разных частей, включая конец."""
+    lines = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+    full = "\n".join(lines)
+    if len(full) <= limit:
+        return full
+    examples = []
+    seen = set()
+    for line in lines:
+        # Учитываем и строчки кода без вызовов функций. Длинные абзацы
+        # вокруг примеров остаются в выборке начала и конца главы.
+        markers = set(re.findall(r"\b[a-zA-Z_][\w.]*\s*\(|//|%|\*\*|\bf['\"]", line))
+        if markers - seen:
+            examples.append(line[:240])
+            seen.update(markers)
+    middle = "\n".join(examples)
+    if len(middle) > limit // 2:
+        middle = middle[:limit // 4] + "\n[…]\n" + middle[-limit // 4:]
+    size = (limit - len(middle) - 12) // 2
+    return full[:size] + "\n[…]\n" + middle + "\n[…]\n" + full[-size:]
+
+
 class BrowserGate:
     """Связь панели Qt с рабочим потоком, в том числе во время ожидания входа."""
 
@@ -155,7 +177,20 @@ class BrowserSession:
                               ensure_ascii=False)
         site = self._grant(page)
         self._progress(f"Читаю страницу · {site}")
-        data = self.call("read", page, query, self.vision)
+        deadline = time.monotonic() + 3
+        while True:
+            data = self.call("read", page, query, self.vision, time.monotonic() >= deadline)
+            if not data or not data.get("waiting"):
+                break
+            if time.monotonic() >= deadline:
+                raise BrowserUnavailable("Страница ещё загружается. Попробуйте снова после загрузки.")
+            time.sleep(0.15)
+            self.gate.check()
+            current = self._page()
+            if current != page:
+                if current[0] != page[0] or origin(current[2]) != site or query:
+                    raise _Takeover
+                page = current
         self.gate.check()
         if not data or data.get("login") or self._page() != page:
             raise _Takeover
@@ -179,6 +214,21 @@ class BrowserSession:
         if self.vision:
             self.image = image
         return result
+
+    def _article(self, page, site):
+        if page != self.source:
+            return "Вкладка изменилась. Сначала вызови read."
+        self.gate.wait(f"Прочитать текст всей загруженной страницы на {site}, включая часть за пределами "
+                       "экрана? В модель попадёт текст или выдержки из длинной статьи.")
+        self._progress(f"Читаю текст статьи · {site}")
+        data = self.call("article", page)
+        self.gate.check()
+        if not data or data.get("login") or self._page() != page:
+            raise _Takeover
+        text = article_excerpt(data["text"])
+        self.targets.clear()
+        return json.dumps({"tab_id": page[0], "site": site, "article": text,
+                           "truncated": data["truncated"] or "[…]" in text}, ensure_ascii=False)
 
     def _tabs(self, action, args):
         if action == "list_tabs":
@@ -243,6 +293,8 @@ class BrowserSession:
                 return "Этот переход недоступен. Предложи ручное управление."
             detail = (f"Открыть «{name}» в новой вкладке?" if action == "open_link"
                       else f"Нажать «{name}»?")
+            if info.get("context"):
+                detail += "\n" + info["context"]
             if info.get("href"):
                 detail += "\n" + info["href"]
         self.gate.wait(f"{origin(page[2])}\n{detail}")
@@ -274,7 +326,7 @@ class BrowserSession:
         elif action in ("list_tabs", "switch_tab", "close_tab"):
             self.call("show")
             return self._tabs(action, args)
-        elif action in ("read", "find", "click", "hover", "open_link", "fill", "enter",
+        elif action in ("read", "read_article", "find", "click", "hover", "open_link", "fill", "enter",
                         "scroll_down", "scroll_up", "back", "handoff"):
             if action == "handoff":
                 raise _Takeover
@@ -283,6 +335,8 @@ class BrowserSession:
             if action == "read":
                 return self._read(page)
             site = self._grant(page)
+            if action == "read_article":
+                return self._article(page, site)
             if action == "find":
                 query = args.get("text")
                 if not isinstance(query, str) or not query.strip() or len(query) > 90:
@@ -317,7 +371,11 @@ class BrowserSession:
             deadline = time.monotonic() + 1.4
             while time.monotonic() < deadline:
                 time.sleep(0.1)
-                if self._page() != page or self.call("settled", page):
+                if self._page() != page:
+                    # У SPA новый URL может появиться раньше первого кадра новой страницы.
+                    time.sleep(0.35)
+                    break
+                if self.call("settled", page):
                     break
         else:
             time.sleep(0.25)

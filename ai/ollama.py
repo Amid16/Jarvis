@@ -18,6 +18,7 @@ from config import (
     OLLAMA_TIMEOUT,
 )
 from ai.action_context import ActionContext
+from ai.lesson import LessonReader
 from ai.provider import AIProvider
 from ai.prompts.loader import load_prompt
 from ai.stream import GenerationStopped, OllamaStream, ThinkingBuffer
@@ -66,8 +67,7 @@ MAX_BROWSER_EXCERPT_CHARS = 1200
 MAX_BROWSER_HISTORY_CHARS = 3600
 
 
-def _tab_target(question: str, snapshot: str) -> str:
-    """Ищем название из текущей просьбы, если его нет среди доступных элементов."""
+def _quoted_title(question: str) -> str:
     if not re.match(
         r"^(?:пожалуйста[,\s]+)?(?:реши|найди|открой|прочитай|покажи|перейди|выбери|"
         r"solve|find|open|read|show)\b", question.strip(), re.I,
@@ -77,13 +77,24 @@ def _tab_target(question: str, snapshot: str) -> str:
     if not quoted:
         return ""
     target = " ".join(quoted[quoted.lastindex].split())
-    if not 2 <= len(target) <= 90:
-        return ""
+    return target if 2 <= len(target) <= 90 else ""
+
+
+def _snapshot_data(snapshot):
     try:
         data = json.loads(snapshot)
     except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _tab_target(question: str, snapshot: str) -> str:
+    """Ищем название из текущей просьбы, если его нет среди доступных элементов."""
+    target = _quoted_title(question)
+    if not target:
         return ""
-    if not isinstance(data, dict) or "elements" not in data:
+    data = _snapshot_data(snapshot)
+    if "elements" not in data:
         return ""
     needle = target.casefold().replace("ё", "е")
     if any(needle in el["label"].casefold().replace("ё", "е") for el in data["elements"]):
@@ -180,6 +191,7 @@ class OllamaProvider(AIProvider):
         searches = {"web_search": {}, "search_memory": {}}
 
         browser_steps = 0
+        lesson = None
         snapshots = []
         image = None
         initial_read = self.read_tab and self.browser is not None
@@ -194,7 +206,10 @@ class OllamaProvider(AIProvider):
             # Ollama принимает images у user. Кадр существует только в одном
             # запросе, не попадает в историю или следующие результаты инструментов.
             current = working_messages
-            if image:
+            if lesson and lesson.article:
+                available_tools = None
+                current = lesson.answer_messages(question)
+            elif image:
                 current = [*working_messages, {
                     "role": "user",
                     "content": "Текущая видимая часть вкладки browser. Синие номера — id из elements. "
@@ -203,8 +218,25 @@ class OllamaProvider(AIProvider):
                     "images": [image],
                 }]
             try:
-                return self._request(current, model=OLLAMA_CHAT_MODEL, tools=available_tools,
-                                     temperature=CHAT_TEMPERATURE, num_ctx=CHAT_NUM_CTX)
+                result = self._request(current, model=OLLAMA_CHAT_MODEL, tools=available_tools,
+                                       temperature=CHAT_TEMPERATURE, num_ctx=CHAT_NUM_CTX)
+                message = result["message"]
+                if (browser_steps and not message.get("tool_calls") and not (message.get("content") or "").strip()
+                        and (message.get("thinking") or result.get("done_reason") == "length")):
+                    # Один повтор только генерации. Не повторяем действия браузера
+                    # и не выдаём содержимое поля thinking за готовый ответ.
+                    self._check_stop()
+                    if self.browser.gate.cancelled:
+                        return result
+                    self.browser.gate.report("thinking", "Формулирую итоговый ответ", 0)
+                    result = self._request([*current, {
+                        "role": "user", "content": "Дай краткий итоговый ответ на исходный вопрос по уже "
+                        "полученным данным. Если чего-то не удалось прочитать, укажи это. Без вызова инструментов.",
+                    }], model=OLLAMA_CHAT_MODEL, tools=None, temperature=CHAT_TEMPERATURE,
+                        num_ctx=CHAT_NUM_CTX, think=False)
+                    if result["message"].get("tool_calls"):
+                        raise RuntimeError("Вместо итогового ответа модель запросила действие. Оно пропущено.")
+                return result
             except urllib.error.HTTPError as error:
                 if error.code == 404:
                     raise RuntimeError(
@@ -227,6 +259,8 @@ class OllamaProvider(AIProvider):
                     {"function": {"name": "browser", "arguments": pending}}
                 ]}
                 pending = None
+            elif lesson and lesson.article:
+                break
             else:
                 message = request_chat(tools)["message"]
             image = None
@@ -270,9 +304,20 @@ class OllamaProvider(AIProvider):
                         if self.browser.gate.cancelled:
                             return "Работа в браузере остановлена."
                         if turn == 0 and question:
+                            lesson = LessonReader.start(question, _quoted_title(question),
+                                                        _snapshot_data(content), getattr(self.browser, "source", None))
                             target = _tab_target(question, content)
                             if target:
                                 pending = {"action": "find", "text": target}
+                        if lesson and not pending:
+                            had_statement = bool(lesson.statement)
+                            pending = lesson.next_action(_snapshot_data(content), self.browser.source)
+                            if lesson.statement and not had_statement:
+                                self.browser.gate.report("active", "Условие задачи прочитано", 0)
+                            if lesson.article:
+                                self.browser.gate.report("active", "Материалы урока прочитаны", 0)
+                            if not pending and not lesson.article:
+                                lesson = None
                         self.browser.gate.report("thinking", "Обдумываю результат", 0)
                 elif browser_steps:
                     content = "Заверши задачу в браузере без других инструментов."
@@ -523,6 +568,7 @@ class OllamaProvider(AIProvider):
         num_ctx: int = None,
         *,
         agent: bool = False,
+        think: bool | None = None,
     ) -> dict:
         data = {
             "model": model,
@@ -544,9 +590,11 @@ class OllamaProvider(AIProvider):
         if options:
             data["options"] = options
 
+        if think is not None:
+            data["think"] = think
+        elif self.stream is not None and model.split(":")[0] == "qwen3":
+            data["think"] = True
         if self.stream is not None:
-            if model.split(":")[0] == "qwen3":
-                data["think"] = True
             result = self.stream.request(OLLAMA_URL, data, OLLAMA_TIMEOUT, agent=agent)
         else:
             request = urllib.request.Request(

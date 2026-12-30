@@ -13,8 +13,8 @@ const inView = r => r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0
     && r.top < innerHeight && r.left < innerWidth;
 const shown = el => el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true});
 const visible = el => shown(el) && inView(el.getBoundingClientRect());
-function* pageText() {
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+function* pageText(root = document.body) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     while (walker.nextNode()) {
         const node = walker.currentNode;
         if (node.data.trim() && !node.parentElement.closest(
@@ -43,6 +43,25 @@ const protectedInput = el => {
 const needsUser = () => Array.from(document.querySelectorAll(
     'input, textarea, [contenteditable], iframe[src*="captcha" i], iframe[title*="captcha" i]'
 )).some(el => (el.tagName === 'IFRAME' || protectedInput(el)) && shown(el) && el.getClientRects().length);
+const dialog = () => Array.from(document.querySelectorAll(
+    'dialog[open],[role=dialog],[aria-modal=true]'
+)).filter(visible).at(-1);
+// У одноимённых кнопок берём подпись ближайшего блока. Она проверяется
+// повторно перед нажатием, даже если сама кнопка осталась прежней.
+const contextFor = el => {
+    for (let box = el.parentElement; box && box !== document.body; box = box.parentElement) {
+        const r = box.getBoundingClientRect();
+        if (r.height > 260 || !inView(r)) break;
+        const parts = [];
+        for (const node of pageText(box)) {
+            if (node.parentElement.closest(controls) || !visible(node.parentElement)) continue;
+            parts.push(node.data);
+            if (parts.length >= 5) break;
+        }
+        if (parts.length) return clipped(parts.join(' '), 140);
+    }
+    return '';
+};
 const describe = el => {
     if (!el.isConnected || !shown(el) || el.matches(':disabled') ||
         el.closest('[aria-hidden=true],[inert],[aria-disabled=true]')) return null;
@@ -57,7 +76,9 @@ const describe = el => {
           el.querySelector('svg title')?.textContent || (el.matches('input[type=button i],input[type=submit i]') && el.value))
         || el.getAttribute('title') || el.tagName;
     const link = el.matches('a[href]');
+    const context = /^(подробнее|условие|details|read more)$/i.test(label.trim()) && contextFor(el);
     return {kind: field ? 'field' : link ? 'link' : 'button', label: clipped(label, 90),
+            ...(context ? {context} : {}),
             href: link ? el.href : '', new_tab: link && el.target === '_blank'};
 };
 // Проверяем реальную область нажатия, в том числе многострочные ссылки
@@ -106,7 +127,11 @@ return info && normalized(info.label).includes(query) ? 'control' : 'text';
 
 _SNAPSHOT = r"""
 globalThis.jarvisNodes = Object.create(null);
-if (needsUser() || !document.body) return {login:true};
+if (needsUser()) return {login:true};
+if (!document.body || (!args[2] && Array.from(document.querySelectorAll(
+    '[aria-busy=true],[role=progressbar]:not([aria-valuenow]),[class*="skeleton" i],[class*="spinner" i]'
+)).some(visible))) return {waiting:true};
+const modal = dialog(), root = modal || document.body;
 const nodes = globalThis.jarvisNodes, elements = [];
 const query = normalized(args[0] || '');
 let truncated = false;
@@ -120,32 +145,67 @@ const add = el => {
     nodes[id] = new WeakRef(el);
     elements.push({id, ...info, pos});
 };
-for (const el of document.querySelectorAll(controls)) {
+// Не даём длинному ряду цифровых кнопок вытеснить навигацию в конце страницы.
+const numbers = [];
+for (const el of root.querySelectorAll(controls)) {
+    if (el.matches('button,a,[role=button],[role=tab]') && /^\s*\d+\s*$/.test(el.textContent)) {
+        numbers.push(el);
+        continue;
+    }
     if (inView(el.getBoundingClientRect())) add(el);
     if (truncated) break;
 }
 const cards = new Set();
 const range = new Range();
 let text = '';
-for (const node of pageText()) {
+for (const node of pageText(root)) {
     if (text.length >= 2500 && (truncated || !query)) break;
     const parent = node.parentElement;
     if (!visible(parent)) continue;
     range.selectNodeContents(node);
     if (!inView(range.getBoundingClientRect())) continue;
+    // У некоторых панелей поверх страницы нет role=dialog. Не подмешиваем
+    // к их тексту перекрытый код или меню на заднем плане.
+    const r = range.getBoundingClientRect();
+    const hit = document.elementFromPoint((Math.max(0,r.left)+Math.min(innerWidth,r.right))/2,
+                                          (Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2);
+    if (hit && !parent.contains(hit) && !hit.contains(parent)) continue;
     if (text.length < 2500) text += clipped(node.data, 2500 - text.length) + ' ';
     if (truncated || parent.closest(controls)) continue;
     const card = controlAt(parent);
     if (card && !cards.has(card)) { cards.add(card); add(card); }
+}
+for (const el of numbers) {
+    if (truncated) break;
+    if (inView(el.getBoundingClientRect())) add(el);
 }
 // Пропускаем кадр целиком при видимых редакторах, заполненных полях и фреймах.
 const capture = args[1] && !Array.from(document.querySelectorAll(
     'input,textarea,select,[contenteditable],iframe,embed,object'
 )).some(el => visible(el) && (!el.matches('input,textarea') || !!el.value));
 return {text:text.trim(), elements, truncated, capture, title:clipped(document.title,120),
-    scope:'viewport', text_truncated:text.length >= 2500,
+    scope:modal ? 'dialog' : 'viewport', text_truncated:text.length >= 2500,
     can_scroll_up:scrollY > 0, can_scroll_down:scrollY+innerHeight < document.documentElement.scrollHeight-1,
     link_count:document.querySelectorAll('a[href]').length};
+"""
+
+_ARTICLE = r"""
+// Отдельное разрешение на чтение за границами экрана. Собираем именно
+// текстовые узлы: innerText всего документа захватил бы и редакторы.
+if (needsUser() || !document.body) return {login:true};
+const root = dialog() || document.body;
+let block = null, text = '';
+for (const node of pageText(root)) {
+    const el = node.parentElement;
+    if (!shown(el) || !el.getClientRects().length ||
+        el.closest('nav,footer,form,button,[role=button],[role=navigation],[role=textbox],iframe,object,embed')) continue;
+    const part = el.closest('h1,h2,h3,h4,h5,li,p,tr,pre,div,section,article');
+    if (block !== part) text += '\n';
+    block = part;
+    text += node.data.slice(0, 48001);
+    if (text.length > 48000) break;
+}
+return {text:text.slice(0,48000), truncated:text.length > 48000};
 """
 
 _ACT = r"""
@@ -154,6 +214,7 @@ const el = globalThis.jarvisNodes?.[key]?.deref();
 if (!el || needsUser()) return false;
 const actual = describe(el);
 if (!actual || actual.kind !== expected.kind || actual.label !== expected.label ||
+        actual.context !== expected.context ||
         actual.href !== expected.href || actual.new_tab !== expected.new_tab) return false;
 const pos = point(el);
 if (!pos) return false;
@@ -181,6 +242,7 @@ return document.activeElement === el && !needsUser() && document.execCommand('in
 
 _SCRIPTS = {
     "read": _SNAPSHOT,
+    "article": _ARTICLE,
     "find": _FIND,
     "act": _ACT,
     "settled": "return !!globalThis.jarvisChanged && performance.now()-globalThis.jarvisChanged > 180;",
