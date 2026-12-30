@@ -15,9 +15,10 @@ OLLAMA_CHAT_MODEL = "qwen3-vl:8b"
 # Снимки видимой страницы после разрешения. Вложения чата работают независимо.
 BROWSER_SCREENSHOTS = True
 
-# Модель для режима агента — подключается, как только нужно
-# вызвать инструмент (поиск, создание файлов и т.д.).
-OLLAMA_AGENT_MODEL = "qwen3:14b"
+# Файловый и браузерный агент. 14b — необязательный локальный тег.
+# Если Ollama не находит его, используем официальную модель 8b.
+OLLAMA_AGENT_MODEL = "qwen3-vl:14b"
+OLLAMA_AGENT_FALLBACK = "qwen3-vl:8b"
 
 # Безопасность агента
 AGENT_ALLOW_OUTSIDE_WORKSPACE = False

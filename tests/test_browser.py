@@ -183,6 +183,40 @@ class BrowserTest(unittest.TestCase):
             files.assert_not_called()
         browser.run.assert_called_once_with({"action": "read"})
 
+    def test_local_agent_fallback_only_for_missing_model(self):
+        provider = OllamaProvider()
+        provider.agent_model = "qwen3-vl:14b"
+        provider._request = Mock(side_effect=[HTTPError("", 404, "", None, None), {}, {}])
+        provider._agent_request([])
+        provider._agent_request([])
+        self.assertEqual([c.kwargs["model"] for c in provider._request.call_args_list],
+                         ["qwen3-vl:14b", "qwen3-vl:8b", "qwen3-vl:8b"])
+        provider.agent_model = "qwen3-vl:14b"
+        provider._request = Mock(side_effect=HTTPError("", 500, "", None, None))
+        with self.assertRaises(HTTPError):
+            provider._agent_request([])
+        provider._request.assert_called_once()
+
+    def test_agent_snapshot_only_for_vision_and_only_for_one_request(self):
+        for model, enabled, expected in (("qwen3-vl:8b", True, True),
+                                         ("qwen3:14b", True, False),
+                                         ("qwen3-vl:8b", False, False)):
+            with self.subTest(model=model, enabled=enabled), patch("ai.ollama.OLLAMA_AGENT_MODEL", model):
+                browser = Mock()
+                browser.gate.cancelled = False
+                provider = OllamaProvider(browser=browser)
+                browser.vision = enabled
+                def run(args):
+                    browser.image = "snapshot" if args["action"] == "read" else None
+                    return "Страница"
+                browser.run.side_effect = run
+                provider._request = Mock(side_effect=[step("outline"), {"message": {"content": "Итог"}}])
+                self.assertEqual(provider._browser_agent("Найди"), "Итог")
+                first, second = provider._request.call_args_list
+                self.assertEqual(first.args[0][-1].get("images"), ["snapshot"] if expected else None)
+                self.assertFalse(any("images" in m for m in second.args[0]))
+                self.assertIsNone(browser.image)
+
     def test_browser_agent_stop_restores_vision(self):
         browser = Mock()
         browser.gate.cancelled = False
