@@ -3,13 +3,17 @@
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 import unittest
 from urllib.error import HTTPError
 from unittest.mock import Mock, patch
 
-from ai.ollama import MAX_BROWSER_STEPS, OllamaProvider
+from ai.ollama import MAX_BROWSER_STEPS, OllamaProvider, _tab_target
 from config import OLLAMA_CHAT_MODEL
+from core.jarvis import Jarvis
+from memory.chat_history import ChatHistory
 from tools.browser import BrowserGate, BrowserSession, BrowserStopped, origin, profile_path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -31,6 +35,33 @@ def step(action, **args):
 class BrowserTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("config.BROWSER_SCREENSHOTS", False, create=True))
+
+    def test_tab_target_is_limited_to_a_requested_missing_title(self):
+        data = json.dumps({"elements": [{"label": "Елка в лесу"}]})
+        for question in ('Открой "Ёлка"', 'Что значит «слово»?', 'Не открывай «Счёт»',
+                         'Реши задачу без названия', 'Найди «' + 'а' * 91 + '»'):
+            self.assertEqual(_tab_target(question, data), "")
+        self.assertEqual(_tab_target('Пожалуйста, найди «Северный   ветер»', data), "Северный ветер")
+        self.assertEqual(_tab_target('Открой "Цены"', "Вкладка недоступна"), "")
+
+    def test_auto_find_ignores_attachments_history_and_unattached_tabs(self):
+        question = 'Найди «Глава»'
+        browser = Mock()
+        browser.gate.cancelled = False
+        browser.run.return_value = json.dumps({"elements": [], "text": question})
+        provider = OllamaProvider(browser=browser)
+        provider._request = Mock(return_value={"message": {"content": "Ответ"}})
+        provider.chat([{"role": "user", "content": question}])
+        browser.run.assert_not_called()
+        provider.read_tab = True
+        for messages in [
+            [{"role": "user", "content": question, "images": ["photo"]}],
+            [{"role": "user", "content": question}, {"role": "assistant", "content": "Готово"},
+             {"role": "user", "content": "Сколько ссылок?"}],
+        ]:
+            provider.chat(messages)
+            browser.run.assert_called_once_with({"action": "read"})
+            browser.run.reset_mock()
 
     def test_missing_chat_model_explains_how_to_install_it(self):
         browser = Mock()
@@ -271,6 +302,96 @@ class ChromiumTest(unittest.TestCase):
         with patch.object(provider, "_request") as request:
             self.assertIn("остановлена", self.invoke(provider.chat, [{"role": "user", "content": "Ссылки?"}]))
             request.assert_not_called()
+
+    def test_lesson_quoted_card_is_found_before_first_model_request(self):
+        self.load("""
+            <button id="materials" role="tab" onclick="document.querySelector('nav').hidden=false">
+                Материалы</button>
+            <section>Классная работа<div style="height:1800px"></div>
+              <h2>Дополнительные задачи</h2>
+              <div id="task" style="cursor:pointer;padding:16px">
+                <span>Трёхзначная возвышенность</span> <span>Зачтено</span>
+              </div>
+            </section>
+            <main hidden><button onclick="document.querySelector('p').hidden=false">Подробнее</button>
+              <p hidden>Условие и примеры</p>
+              <button onclick="this.parentElement.hidden=true; document.querySelector('#materials').hidden=false">
+                К уроку</button>
+            </main>
+            <nav hidden><button onclick="document.querySelector('aside').hidden=false">Учебник</button></nav>
+            <aside hidden><button onclick="document.querySelector('article').hidden=false">Глава</button></aside>
+            <article hidden>Учебный материал урока</article>
+            <script>
+              document.querySelector('#task').addEventListener('click', () => {
+                document.querySelector('section').hidden = true;
+                document.querySelector('#materials').hidden = true;
+                document.querySelector('main').hidden = false;
+              });
+            </script>
+        """)
+        with patch("config.BROWSER_SCREENSHOTS", True):
+            provider = OllamaProvider(browser=self.browser)
+        provider.read_tab = True
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        core = Jarvis(provider, Mock(), background_memory=False, history=ChatHistory("window", folder / "test.db"))
+        self.addCleanup(core.shutdown)
+        core.actions.entries.append('Открой "Чужая карточка"')
+        seen = []
+        labels = ("Трёхзначная", "Подробнее", "К уроку", "Материалы", "Учебник", "Глава")
+
+        def request(messages, **kwargs):
+            result = json.loads(messages[-2]["content"])
+            seen.append(result)
+            self.assertEqual(len([m for m in messages if "images" in m]), 1)
+            self.assertEqual([t["function"]["name"] for t in kwargs["tools"]], ["browser"])
+            self.assertFalse(any("thinking" in m for m in messages))
+            if len(seen) == 1:
+                self.assertEqual(sum(kind == "confirm" for kind, _ in self.events), 1)
+                self.assertIn("Материалы", json.loads(messages[-4]["content"])["excerpt"])
+                self.assertEqual(result["filter"], "Трехзначная возвышенность")
+                self.assertIn("Дополнительные задачи", result["text"])
+            if len(seen) > len(labels):
+                self.assertNotIn("Условие и примеры", result["text"])
+                self.assertIn("Условие и примеры", str(messages[:-2]))
+                self.assertIn("Учебный материал урока", result["text"])
+                return {"message": {"content": "Готово"}}
+            label = labels[len(seen) - 1]
+            key = next(el["id"] for el in result["elements"] if label in el["label"])
+            action = step("click", element=key)
+            action["message"]["thinking"] = "Тестовое поле"
+            return action
+
+        provider._request = request
+        reply = self.invoke(core.handle_message, 'Реши задачу "Трехзначная возвышенность" по материалам.')
+        self.assertEqual(reply.text, "Готово")
+        self.assertEqual(len(seen), len(labels) + 1)
+        self.assertEqual(sum(kind == "confirm" for kind, _ in self.events), len(labels) + 1)
+        self.assertEqual(sum(text.startswith("Ищу") for _, text in self.events), 1)
+
+    def test_find_plain_text_keeps_nearby_actions_and_ignores_hidden_and_editor_text(self):
+        self.load("""
+            <div hidden>Справочник</div><div contenteditable>Справочник</div>
+            <input value="Справочник">
+            <div style="height:1800px"></div>
+            <h2>Справочник</h2><button>Подробнее</button>
+        """)
+        page = json.loads(self.run_step({"action": "find", "text": "справочник"}))
+        self.assertIn("Справочник", page["text"])
+        self.assertEqual([item["label"] for item in page["elements"]], ["Подробнее"])
+        self.assertTrue(page["can_scroll_up"])
+
+    def test_missing_title_preserves_controls_and_does_not_repeat_find(self):
+        self.load('<button>Другой раздел</button><input value="Личный текст">')
+        provider = OllamaProvider(browser=self.browser)
+        provider.read_tab = True
+        provider._request = Mock(return_value={"message": {"content": "Ответ"}})
+        text = "Найди «Личный текст»"
+        self.invoke(provider.chat, [{"role": "user", "content": text}])
+        data = json.loads(provider._request.call_args.args[0][-1]["content"])
+        self.assertEqual(data["not_found_in_loaded_content"], "Личный текст")
+        self.assertIn("Другой раздел", [e["label"] for e in data["elements"]])
+        self.assertNotIn("Личный текст", data["text"])
+        self.assertEqual(sum(text.startswith("Ищу") for _, text in self.events), 1)
 
     def test_read_fill_click_scroll_and_permissions(self):
         data = self.run_step({"action": "read"})

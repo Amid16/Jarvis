@@ -30,7 +30,8 @@ RUN_AGENT_TOOL = _tool(
 )
 BROWSER_TOOL = _tool(
     "browser", "Один шаг в браузере JARVIS. read читает текущую вкладку. open открывает URL. "
-    "find прокручивает к элементу по подписи. click нажимает кнопку или ссылку, hover раскрывает меню, "
+    "find ищет подпись или текст во всей загруженной странице и прокручивает к совпадению. "
+    "click нажимает карточку, кнопку или ссылку, hover раскрывает меню, "
     "open_link открывает ссылку по id в новой вкладке. fill вводит текст, enter нажимает Enter. "
     "list_tabs показывает вкладки, switch_tab выбирает, close_tab закрывает. handoff для ручного входа.",
     {
@@ -41,7 +42,7 @@ BROWSER_TOOL = _tool(
         "url": _text("Полный HTTPS-адрес для open"),
         "element": {"type": "integer", "description": "id из elements активной вкладки, для click, hover, open_link, fill, enter"},
         "tab_id": {"type": "integer", "description": "Номер вкладки из list_tabs или снимка, для switch_tab и close_tab"},
-        "text": _text("Часть подписи для find или текст для fill"),
+        "text": _text("Фрагмент названия или текста для find, текст ввода для fill"),
     }, "action",
 )
 

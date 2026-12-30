@@ -6,12 +6,34 @@ import json
 # Аргументы передаются только как значения JSON.
 _HELPERS = r"""
 const clipped = (s, n) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+const normalized = s => s.replace(/\s+/g, ' ').trim().toLowerCase().replace(/ё/g, 'е');
 const controls = 'a[href],button,input,textarea,[contenteditable]:not([contenteditable=false]),' +
-    '[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[onclick],summary';
+    '[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[role=treeitem],[onclick],summary';
 const inView = r => r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0
     && r.top < innerHeight && r.left < innerWidth;
 const shown = el => el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true});
 const visible = el => shown(el) && inView(el.getBoundingClientRect());
+function* pageText() {
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (node.data.trim() && !node.parentElement.closest(
+            'script,style,noscript,template,input,textarea,select,option,[contenteditable],[hidden],[aria-hidden=true],[inert]'
+        )) yield node;
+    }
+}
+// Карточки с обработчиком на контейнере часто не имеют ни href, ни role.
+// Не назначаем кнопкой произвольный текст или целый раздел с полями ввода.
+const controlAt = el => {
+    const native = el.closest(controls);
+    if (native) return native;
+    if (getComputedStyle(el).cursor !== 'pointer') return null;
+    while (el.parentElement && getComputedStyle(el.parentElement).cursor === 'pointer')
+        el = el.parentElement;
+    if (el === document.body || el === document.documentElement ||
+        el.matches('label,select,option') || el.querySelector(controls + ',select,iframe')) return null;
+    return el;
+};
 const protectedInput = el => {
     const meta = [el.type, el.name, el.id, el.autocomplete, el.placeholder,
                   el.getAttribute('aria-label')].join(' ');
@@ -48,7 +70,7 @@ const point = el => {
         for (const [u,v] of [[.5,.5],[.2,.5],[.8,.5],[.5,.2],[.5,.8]]) {
             const px = x+w*u, py = y+h*v;
             const target = document.elementFromPoint(px,py);
-            if (target && el.contains(target) && target.closest(controls) === el) return [px,py];
+            if (target && el.contains(target) && controlAt(target) === el) return [px,py];
         }
     }
     return null;
@@ -56,50 +78,72 @@ const point = el => {
 """
 
 _FIND = r"""
-if (needsUser()) return false;
-const query = args[0].toLowerCase();
+if (needsUser() || !document.body) return false;
+const query = normalized(args[0]);
+let match = null;
 for (const el of document.querySelectorAll(controls)) {
-    if (describe(el)?.label.toLowerCase().includes(query)) {
-        el.scrollIntoView({block:'center', inline:'nearest', behavior:'instant'});
-        return true;
+    const info = describe(el);
+    if (!info) continue;
+    const label = normalized(info.label);
+    if (label === query) { match = el; break; }
+    if (!match && label.includes(query)) match = el;
+}
+if (!match) {
+    for (const node of pageText()) {
+        const el = node.parentElement;
+        if (!normalized(node.data).includes(query) || !shown(el) || !el.getClientRects().length) continue;
+        const card = controlAt(el);
+        if (card && describe(card)) { match = card; break; }
+        if (!match) match = el;
     }
 }
-return false;
+if (!match) return false;
+match.scrollIntoView({block:'center', inline:'nearest', behavior:'instant'});
+const target = controlAt(match);
+const info = target && describe(target);
+return info && normalized(info.label).includes(query) ? 'control' : 'text';
 """
 
 _SNAPSHOT = r"""
 globalThis.jarvisNodes = Object.create(null);
 if (needsUser() || !document.body) return {login:true};
 const nodes = globalThis.jarvisNodes, elements = [];
-const query = (args[0] || '').toLowerCase();
+const query = normalized(args[0] || '');
 let truncated = false;
-for (const el of document.querySelectorAll(controls)) {
-    if (!inView(el.getBoundingClientRect())) continue;
+const add = el => {
     const info = describe(el);
-    if (!info || (query && !info.label.toLowerCase().includes(query))) continue;
+    if (!info || (query && !normalized(info.label).includes(query))) return;
     const pos = point(el);
-    if (!pos) continue;
-    if (elements.length >= 30) { truncated = true; break; }
+    if (!pos) return;
+    if (elements.length >= 30) { truncated = true; return; }
     const id = elements.length + 1;
     nodes[id] = new WeakRef(el);
     elements.push({id, ...info, pos});
+};
+for (const el of document.querySelectorAll(controls)) {
+    if (inView(el.getBoundingClientRect())) add(el);
+    if (truncated) break;
 }
-const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+const cards = new Set();
 const range = new Range();
 let text = '';
-while (walker.nextNode() && text.length < 2500) {
-    const node = walker.currentNode, parent = node.parentElement;
-    if (!node.data.trim() || parent.closest(
-        'script,style,noscript,template,input,textarea,select,option,[contenteditable],[hidden],[aria-hidden=true]'
-    ) || !visible(parent)) continue;
+for (const node of pageText()) {
+    if (text.length >= 2500 && (truncated || !query)) break;
+    const parent = node.parentElement;
+    if (!visible(parent)) continue;
     range.selectNodeContents(node);
-    if (inView(range.getBoundingClientRect())) text += clipped(node.data, 2500 - text.length) + ' ';
+    if (!inView(range.getBoundingClientRect())) continue;
+    if (text.length < 2500) text += clipped(node.data, 2500 - text.length) + ' ';
+    if (truncated || parent.closest(controls)) continue;
+    const card = controlAt(parent);
+    if (card && !cards.has(card)) { cards.add(card); add(card); }
 }
 // Пропускаем кадр целиком при видимых редакторах, заполненных полях и фреймах.
 const capture = args[1] && !Array.from(document.querySelectorAll(
     'input,textarea,select,[contenteditable],iframe,embed,object'
 )).some(el => visible(el) && (!el.matches('input,textarea') || !!el.value));
 return {text:text.trim(), elements, truncated, capture, title:clipped(document.title,120),
+    scope:'viewport', text_truncated:text.length >= 2500,
     can_scroll_up:scrollY > 0, can_scroll_down:scrollY+innerHeight < document.documentElement.scrollHeight-1,
     link_count:document.querySelectorAll('a[href]').length};
 """

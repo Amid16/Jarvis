@@ -147,7 +147,7 @@ class BrowserSession:
             self.allowed.add(site)
         return site
 
-    def _read(self, page, query=""):
+    def _read(self, page, query="", *, missed=""):
         self._clear_targets()
         if page[2] in ("", "about:blank"):
             self.known_tabs.add(page[0])
@@ -173,6 +173,8 @@ class BrowserSession:
                 del item["new_tab"]
         if query:
             data["filter"] = query
+        if missed:
+            data["not_found_in_loaded_content"] = missed
         result = json.dumps({"tab_id": page[0], "site": site, **data}, ensure_ascii=False)
         if self.vision:
             self.image = image
@@ -284,12 +286,16 @@ class BrowserSession:
             if action == "find":
                 query = args.get("text")
                 if not isinstance(query, str) or not query.strip() or len(query) > 90:
-                    return "Укажи часть подписи кнопки, ссылки или поля в text."
-                self._progress("Ищу элемент на странице")
-                if not self.call("find", page, query.strip()):
-                    return "Совпадений нет или страница изменилась. Вызови read."
+                    return "Укажи в text часть подписи или текста страницы длиной до 90 символов."
+                query = query.strip()
+                self._progress(f"Ищу на странице · {site}")
+                found = self.call("find", page, query)
+                if not found:
+                    # Оставляем доступными вкладки, фильтры и переходы даже при промахе.
+                    return self._read(page, missed=query)
                 time.sleep(0.2)
-                return self._read(page, query.strip())
+                # У заголовка нет номера. Оставляем кнопки рядом с ним.
+                return self._read(page, query if found == "control" else "")
             if action in ("click", "hover", "open_link", "fill", "enter"):
                 error = self._interact(page, action, args)
                 if error:

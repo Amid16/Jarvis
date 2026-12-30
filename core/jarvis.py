@@ -289,6 +289,7 @@ class Jarvis:
                 role, previous = self.transcript[-1] if self.transcript else ("", "")
                 answer = self.provider.chat(
                     messages, actions=self.actions, search_memory=self._search_memory,
+                    user_text=text,
                     allow_overwrite=overwrite_allowed(text, previous if role == "assistant" else ""),
                 )
             else:
