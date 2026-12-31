@@ -158,6 +158,10 @@ def _valid_argument(value, schema):
     return kind is None
 
 
+class AgentModelMissing(RuntimeError):
+    """Ollama не нашла настроенную модель агента."""
+
+
 class OllamaProvider(AIProvider):
 
     def __init__(self, browser=None, stream: OllamaStream | None = None):
@@ -415,12 +419,27 @@ class OllamaProvider(AIProvider):
         try:
             return self._request(messages, model=self.agent_model, agent=True, **kwargs)
         except urllib.error.HTTPError as error:
-            if (error.code != 404 or self.agent_model != "qwen3-vl:14b"
-                    or not config.OLLAMA_AGENT_FALLBACK or config.OLLAMA_AGENT_FALLBACK == self.agent_model):
+            if error.code != 404:
                 raise
-            self.agent_model = config.OLLAMA_AGENT_FALLBACK
-            emit("agent", f"Локальная Qwen3-VL 14B не найдена. Агент использует {self.agent_model}.")
-            return self._request(messages, model=self.agent_model, agent=True, **kwargs)
+            raise AgentModelMissing(
+                f"Модель агента {self.agent_model} не найдена. Сверьте OLLAMA_AGENT_MODEL "
+                "в config.py с выводом ollama list."
+            ) from None
+
+    def _agent_supports_images(self):
+        """Проверяем возможности конкретной сборки до передачи снимков."""
+        request = urllib.request.Request(
+            OLLAMA_URL.rstrip("/") + "/api/show",
+            data=json.dumps({"model": self.agent_model}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=3) as response:
+                info = json.load(response)
+            capabilities = info.get("capabilities") if isinstance(info, dict) else None
+            return isinstance(capabilities, list) and "vision" in capabilities
+        except (OSError, ValueError):
+            return False
 
     def _browser_agent(self, task):
         """Агент работает в той же вкладке и с теми же подтверждениями."""
@@ -431,7 +450,7 @@ class OllamaProvider(AIProvider):
         messages = [{"role": "system", "content": load_prompt("browser_agent")},
                     {"role": "user", "content": task}]
         snapshots = []
-        supports_images = self.agent_model.lower().split(":")[0].endswith("qwen3-vl")
+        supports_images = browser.vision and self._agent_supports_images()
         browser.text_only = not supports_images
         browser.image = None
         try:
@@ -477,6 +496,8 @@ class OllamaProvider(AIProvider):
             return "Агент не вернул итог. Проверь текущее состояние через read, не повторяй отправку."
         except (GenerationStopped, BrowserStopped, BrowserUnavailable):
             raise
+        except AgentModelMissing as error:
+            return str(error)
         except (OSError, ValueError, RuntimeError):
             return "Ошибка модели агента. Проверь страницу через read, не повторяй отправку."
         finally:

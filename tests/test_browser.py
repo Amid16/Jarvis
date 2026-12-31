@@ -183,25 +183,21 @@ class BrowserTest(unittest.TestCase):
             files.assert_not_called()
         browser.run.assert_called_once_with({"action": "read"})
 
-    def test_local_agent_fallback_only_for_missing_model(self):
+    def test_missing_agent_reports_model_without_switching_to_chat(self):
         provider = OllamaProvider()
-        provider.agent_model = "qwen3-vl:14b"
-        provider._request = Mock(side_effect=[HTTPError("", 404, "", None, None), {}, {}])
-        provider._agent_request([])
-        provider._agent_request([])
-        self.assertEqual([c.kwargs["model"] for c in provider._request.call_args_list],
-                         ["qwen3-vl:14b", "qwen3-vl:8b", "qwen3-vl:8b"])
-        provider.agent_model = "qwen3-vl:14b"
-        provider._request = Mock(side_effect=HTTPError("", 500, "", None, None))
-        with self.assertRaises(HTTPError):
+        provider._request = Mock(side_effect=HTTPError("", 404, "", None, None))
+        with self.assertRaisesRegex(RuntimeError, "ollama list"):
             provider._agent_request([])
-        provider._request.assert_called_once()
+        provider._request.assert_called_once_with([], model=OLLAMA_AGENT_MODEL, agent=True)
 
     def test_agent_snapshot_only_for_vision_and_only_for_one_request(self):
-        for model, enabled, expected in (("qwen3-vl:8b", True, True),
-                                         ("qwen3:14b", True, False),
-                                         ("qwen3-vl:8b", False, False)):
-            with self.subTest(model=model, enabled=enabled), patch("ai.ollama.OLLAMA_AGENT_MODEL", model):
+        for capabilities, enabled, expected in ((["vision", "tools"], True, True),
+                                                (["tools"], True, False),
+                                                (["vision"], False, False)):
+            with self.subTest(capabilities=capabilities, enabled=enabled), patch("urllib.request.urlopen") as show:
+                show.return_value.__enter__.return_value.read.return_value = json.dumps(
+                    {"capabilities": capabilities}
+                ).encode()
                 browser = Mock()
                 browser.gate.cancelled = False
                 provider = OllamaProvider(browser=browser)
@@ -212,6 +208,10 @@ class BrowserTest(unittest.TestCase):
                 browser.run.side_effect = run
                 provider._request = Mock(side_effect=[step("outline"), {"message": {"content": "Итог"}}])
                 self.assertEqual(provider._browser_agent("Найди"), "Итог")
+                if enabled:
+                    self.assertEqual(json.loads(show.call_args.args[0].data), {"model": OLLAMA_AGENT_MODEL})
+                else:
+                    show.assert_not_called()
                 first, second = provider._request.call_args_list
                 self.assertEqual(first.args[0][-1].get("images"), ["snapshot"] if expected else None)
                 self.assertFalse(any("images" in m for m in second.args[0]))
@@ -222,6 +222,7 @@ class BrowserTest(unittest.TestCase):
         browser.gate.cancelled = False
         browser.run.side_effect = BrowserStopped
         provider = OllamaProvider(browser=browser)
+        provider._agent_supports_images = Mock(return_value=True)
         browser.vision = True
         provider._request = Mock(return_value={"message": {"tool_calls": [
             {"function": {"name": "run_browser_agent", "arguments": {"task": "Найди"}}}
