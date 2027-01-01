@@ -20,6 +20,8 @@ def excerpt(text, limit):
 
 def summarize(name, args, result):
     # Путь и результат берём у инструмента, а не из отчёта модели.
+    if name == "run_command":
+        return f"Выполнена команда {args['command']}"
     if name == "web_search":
         return "Поиск в интернете по запросу " + excerpt(str(args.get("query", "")), 200)
     if name == "list_workspace_files":

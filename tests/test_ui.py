@@ -66,6 +66,44 @@ class ChatTest(unittest.TestCase):
         QTest.keyClick(self.view.line, Qt.Key.Key_Return)
         self.wait_for(self.view.line.isEnabled)
 
+    def request_terminal(self):
+        provider = self.window.worker.jarvis.provider
+        self.chat.side_effect = lambda *a, **kw: provider._run_tool({
+            "function": {"name": "run_command", "arguments": {"command": "ver"}}
+        })
+        self.view.line.setPlainText("Проверь версию ОС")
+        self.view.send.click()
+        self.wait_for(lambda: self.window.command_dialog is not None)
+        return self.window.command_dialog
+
+    def test_terminal_approval_in_window(self):
+        with patch("tools.terminal._execute", return_value="Подтверждённый результат") as execute:
+            box = self.request_terminal()
+            self.assertIn("Команда: ver", box.text())
+            self.assertEqual(box.defaultButton().text(), "Отклонить")
+            execute.assert_not_called()
+            next(b for b in box.buttons() if b.text() == "Запустить один раз").click()
+            self.wait_for(self.view.line.isEnabled)
+            execute.assert_called_once()
+            self.assertIsNone(self.window.command_dialog)
+
+    def test_terminal_reject_and_stop_never_launch(self):
+        with patch("tools.terminal._execute") as execute:
+            self.request_terminal().defaultButton().click()
+            self.wait_for(self.view.line.isEnabled)
+            self.window.worker.jarvis.provider.commands_left = 3
+            self.request_terminal()
+            self.view.stop_response.click()
+            self.wait_for(self.view.line.isEnabled)
+            self.assertIsNone(self.window.command_dialog)
+            execute.assert_not_called()
+
+    def test_terminal_close_releases_worker(self):
+        with patch("tools.terminal._execute") as execute:
+            self.request_terminal()
+            self.close_window()
+            execute.assert_not_called()
+
     def test_long_chat_loads_in_pages_without_losing_position(self):
         size = self.view.HISTORY_PAGE_SIZE
         messages = [("user" if i % 2 == 0 else "assistant", str(i)) for i in range(size * 2 + 8)]

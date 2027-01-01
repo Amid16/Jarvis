@@ -20,6 +20,7 @@ OLLAMA_AGENT_MODEL = "frob/ministral-3:14b"
 
 # Безопасность агента
 AGENT_ALLOW_OUTSIDE_WORKSPACE = False
+AGENT_COMMANDS_ENABLED = True  # Только разрешённые команды с подтверждением каждого запуска
 WORKSPACE_DIR = os.path.join(BASE_DIR, "workspace")
 
 # Параметры генерации. Чем ниже temperature, тем стабильнее и

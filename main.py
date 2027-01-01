@@ -10,6 +10,7 @@ import re
 import sqlite3
 
 from config import JARVIS_NAME
+from ai.ollama import OllamaProvider
 from core.events import bus
 from core.jarvis import Jarvis
 from memory.chat_history import ChatHistory
@@ -84,13 +85,21 @@ def manage_chats(jarvis, text):
     return True
 
 
+def confirm_command(prompt):
+    try:
+        return input(f"\n{prompt}\nДля запуска введите «да», иначе нажмите Enter: ").strip().casefold() == "да"
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
 def main():
     print(f"{JARVIS_NAME} запускается...")
     print("Введите 'exit' для выхода.\n")
 
     # background_memory=False: анализ диалога для памяти запускаем сами,
     # после ответа и озвучки — так порядок вывода остаётся прежним.
-    jarvis = Jarvis(background_memory=False, history=ChatHistory("console"))
+    jarvis = Jarvis(provider=OllamaProvider(confirm_command=confirm_command),
+                    background_memory=False, history=ChatHistory("console"))
     print("Команды истории — «чаты», «открой чат N», «новый чат».")
     if jarvis.chat_id:
         print(f"Продолжаем чат №{jarvis.chat_id}.")

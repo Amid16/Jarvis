@@ -1,6 +1,9 @@
 """Схемы для Ollama. Правила выбора инструментов находятся в системных промптах."""
 
 
+from tools.terminal import COMMANDS
+
+
 def _tool(name, description, properties, *required):
     params = {"type": "object", "properties": properties}
     if required:
@@ -25,7 +28,8 @@ SEARCH_MEMORY_TOOL = _tool(
 )
 RUN_AGENT_TOOL = _tool(
     "run_agent", "Работа в workspace. Создать Word, Excel, PowerPoint, Python-файл или черновик навыка, "
-    "вставить картинку, показать список или переименовать файл. Поиск выполняй сам.",
+    "вставить картинку, показать список или переименовать файл. Проверить систему или Ollama "
+    "через разрешённую диагностическую команду. Поиск выполняй сам.",
     {"task": _text("Полная задача на русском с именами, форматом, содержанием и уточнениями.")}, "task",
 )
 BROWSER_AGENT_TOOL = _tool(
@@ -74,8 +78,16 @@ _SLIDE = {
     },
 }
 
+COMMAND_TOOL = _tool(
+    "run_command", "Выполнить одну диагностическую команду после проверки и разрешения пользователя. "
+    "dir показывает содержимое workspace, cd — путь, ver — версию системы.",
+    {"command": {"type": "string", "enum": list(COMMANDS)}}, "command",
+)
+COMMAND_TOOL["function"]["parameters"]["additionalProperties"] = False
+
 TOOLS = [
     WEB_SEARCH_TOOL,
+    COMMAND_TOOL,
     _tool("create_docx", "Создать документ Word.", {
         "filename": _text("Имя .docx"),
         "title": _text("Заголовок"),

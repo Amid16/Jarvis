@@ -1,13 +1,13 @@
 """Запуск окна JARVIS и связь интерфейса UI/ui.py с ядром."""
 
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 
-from PyQt6.QtCore import QObject, QThread, QTimer, QUrl, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, QThread, QTimer, QUrl, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QDesktopServices, QFont
-from PyQt6.QtWidgets import QApplication, QMainWindow
+from PyQt6.QtWidgets import QApplication, QMainWindow, QMessageBox
 
 from ai.ollama import OllamaProvider
 from ai.stream import OllamaStream
@@ -31,6 +31,7 @@ STATUS_TEXT = {
 class JarvisWorker(QObject):
     """Все обращения к ядру выполняются в рабочем потоке."""
 
+    command_requested = pyqtSignal(str, object)
     chat_loaded = pyqtSignal(int, list)
     history_ready = pyqtSignal(str, list, list)
     organized = pyqtSignal(str, int, object)
@@ -62,12 +63,25 @@ class JarvisWorker(QObject):
         bus.console_enabled = False
         self.unsubscribe = bus.subscribe(self.event_received.emit)
         try:
-            self.jarvis = Jarvis(provider=OllamaProvider(browser=self.browser, stream=self.stream),
+            self.jarvis = Jarvis(provider=OllamaProvider(browser=self.browser, stream=self.stream,
+                                                         confirm_command=self.confirm_command),
                                  background_memory=True, history=ChatHistory("window"))
         except Exception as error:
             self.failed.emit(f"Не удалось запустить JARVIS. {error}")
             return
         self.chat_loaded.emit(self.jarvis.chat_id, self.jarvis.transcript)
+
+    def confirm_command(self, prompt):
+        # Свой Future для каждого запуска. Поздний ответ не разблокирует следующий.
+        decision = Future()
+        self.command_requested.emit(prompt, decision)
+        while not self.stream.cancelled.is_set():
+            try:
+                return decision.result(timeout=0.1)
+            except TimeoutError:
+                continue
+        decision.cancel()
+        return False
 
     @pyqtSlot(int)
     def switch(self, key):
@@ -233,6 +247,8 @@ class MainWindow(QMainWindow):
         self.worker.browser_ready.connect(self.on_browser_ready)
         self.worker.browser_event.connect(self.on_browser_event)
         self.stop_requested.connect(self.worker.stop)
+        self.command_dialog = None
+        self.worker.command_requested.connect(self.confirm_command)
         self.worker.chat_loaded.connect(self.on_chat_loaded)
         self.worker.history_ready.connect(self.on_history)
         self.worker.event_received.connect(self.on_event)
@@ -369,8 +385,39 @@ class MainWindow(QMainWindow):
         else:
             self.worker.gate.respond(decision, ticket)
 
+    def confirm_command(self, prompt, decision):
+        if self.closing or self.worker.stream.cancelled.is_set() or decision.done():
+            if not decision.done():
+                decision.set_result(False)
+            return
+        box = QMessageBox(self)
+        self.command_dialog = box
+        box.setWindowTitle("JARVIS · Команда агента")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(prompt)
+        allow = box.addButton("Запустить один раз", QMessageBox.ButtonRole.AcceptRole)
+        deny = box.addButton("Отклонить", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(deny)
+        box.setEscapeButton(deny)
+
+        def finish(_):
+            if self.command_dialog is box:
+                self.command_dialog = None
+            if not decision.done() and decision.set_running_or_notify_cancel():
+                decision.set_result(box.clickedButton() is allow and not self.closing)
+            if not self.closing and not self.worker.stream.cancelled.is_set():
+                self.view.set_status("Агент работает…")
+            box.deleteLater()
+
+        box.finished.connect(finish)
+        self.view.set_status("Жду разрешения на команду")
+        box.show()
+
     def cancel_response(self):
         self.worker.stream.cancel()
+        if self.command_dialog:
+            self.command_dialog.reject()
         self.worker.gate.respond("stop")
         self.view.stop_response.setEnabled(False)
         self.view.set_status("Останавливаю…")
@@ -558,6 +605,8 @@ class MainWindow(QMainWindow):
             self.voice_chat.stop(disarm=True)
             self.stop_speech()
             self.worker.stream.cancel()
+            if self.command_dialog:
+                self.command_dialog.reject()
             self.worker.gate.respond("stop")
             self.view.web.shutdown()
             self.view.setEnabled(False)

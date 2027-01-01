@@ -22,10 +22,15 @@ from ai.lesson import LessonReader
 from ai.provider import AIProvider
 from ai.prompts.loader import load_prompt
 from ai.stream import GenerationStopped, OllamaStream, ThinkingBuffer
-from ai.tool_schemas import BROWSER_AGENT_TOOL, BROWSER_TOOL, RUN_AGENT_TOOL, SEARCH_MEMORY_TOOL, TOOLS, WEB_SEARCH_TOOL
+from ai.tool_schemas import (
+    BROWSER_AGENT_TOOL, BROWSER_TOOL, COMMAND_TOOL, RUN_AGENT_TOOL,
+    SEARCH_MEMORY_TOOL, TOOLS, WEB_SEARCH_TOOL,
+)
 from core.events import emit
 from tools.browser import BrowserStopped, BrowserUnavailable
 from tools.web_search import web_search
+from tools.terminal import COMMANDS, run_command
+from tools import ToolSuccess
 from tools.office import create_docx, create_xlsx, create_pptx
 from tools.python_file import write_python_file
 from tools.skills import draft_skill
@@ -43,6 +48,7 @@ def _insert_pptx_image(**kwargs):
 
 
 TOOL_FUNCTIONS = {
+    "run_command": run_command,
     "web_search": web_search,
     "create_docx": create_docx,
     "create_xlsx": create_xlsx,
@@ -59,6 +65,7 @@ TOOL_PARAMS = {tool["function"]["name"]: tool["function"]["parameters"] for tool
 # Сколько кругов может сделать файловый агент на одну задачу.
 # Защита от зацикливания.
 MAX_AGENT_ROUNDS = 5
+MAX_COMMANDS = 3
 
 # Ограничиваем циклы вызовов инструментов в рамках одного ответа.
 MAX_CHAT_TOOL_ROUNDS = 3
@@ -164,7 +171,10 @@ class AgentModelMissing(RuntimeError):
 
 class OllamaProvider(AIProvider):
 
-    def __init__(self, browser=None, stream: OllamaStream | None = None):
+    def __init__(self, browser=None, stream: OllamaStream | None = None, *, confirm_command=None):
+        self.confirm_command = confirm_command
+        self.commands_left = MAX_COMMANDS
+        self.command_mode = False
         self.agent_model = OLLAMA_AGENT_MODEL
         self.browser = browser
         if browser is not None:
@@ -185,6 +195,8 @@ class OllamaProvider(AIProvider):
     ) -> str:
         """Чат ищет в сети и памяти, в режиме окна также управляет браузером."""
         self.thinking.clear()
+        self.commands_left = MAX_COMMANDS
+        self.command_mode = False
         actions = actions or ActionContext()
         working_messages = list(messages)
         tools = [WEB_SEARCH_TOOL, RUN_AGENT_TOOL]
@@ -290,7 +302,9 @@ class OllamaProvider(AIProvider):
                 function = call.get("function", {})
                 name = function.get("name")
                 arguments = function.get("arguments", {})
-                if name == "browser" and self.browser is not None:
+                if self.command_mode and name != "run_agent":
+                    content = "После команды доступна только локальная работа агента."
+                elif name == "browser" and self.browser is not None:
                     browser_steps += 1
                     # Данные сайта не открывают доступ к файловому агенту, памяти или поиску.
                     tools = [BROWSER_TOOL] if delegated else [BROWSER_TOOL, BROWSER_AGENT_TOOL]
@@ -350,6 +364,8 @@ class OllamaProvider(AIProvider):
                     content = self._chat_search(name, arguments, searches[name], search_memory)
                 elif name == "run_agent":
                     content = self._delegate(call, actions, allow_overwrite=allow_overwrite)
+                    if self.command_mode:
+                        tools = [RUN_AGENT_TOOL]
                 else:
                     content = f"Неизвестный инструмент: {name}"
                 working_messages.append({
@@ -557,9 +573,12 @@ class OllamaProvider(AIProvider):
         tool_log = []
 
         for _ in range(MAX_AGENT_ROUNDS):
+            available = [tool for tool in TOOLS
+                         if (tool is not COMMAND_TOOL or self._commands_available())
+                         and (tool is not WEB_SEARCH_TOOL or not self.command_mode)]
             result = self._agent_request(
                 working_messages,
-                tools=TOOLS,
+                tools=available,
                 temperature=AGENT_TEMPERATURE,
                 num_ctx=AGENT_NUM_CTX,
             )
@@ -626,6 +645,18 @@ class OllamaProvider(AIProvider):
             f"(это факты, опирайся на них):\n" + "\n".join(lines)
         )
 
+    def _commands_available(self):
+        return config.AGENT_COMMANDS_ENABLED and self.confirm_command is not None and self.commands_left > 0
+
+    def _confirm_once(self, prompt):
+        self._check_stop()
+        self.command_mode = True
+        self.commands_left -= 1
+        allowed = self.confirm_command(prompt) is True
+        if not allowed:
+            self.commands_left = 0
+        return allowed
+
     def _run_tool(self, call: dict, allow_overwrite: bool = False) -> str:
         function = call.get("function", {})
         name = function.get("name")
@@ -635,6 +666,25 @@ class OllamaProvider(AIProvider):
             return f"Неизвестный инструмент: {name}"
         if not isinstance(arguments, dict):
             return "Передай аргументы инструмента объектом JSON."
+
+        if self.command_mode and name == "web_search":
+            return "После команды веб-поиск отключён до конца ответа."
+        if name == "run_command":
+            if not self._commands_available():
+                return "Запуск команд недоступен. Не повторяй запрос."
+            if set(arguments) != {"command"}:
+                return "Команда отклонена. Разрешено только поле command."
+            command = arguments["command"]
+            result = run_command(command, approve=self._confirm_once,
+                                 cancelled=self.stream.cancelled if self.stream else None)
+            self._check_stop()
+            if isinstance(result, ToolSuccess):
+                emit("note", f"Команда «{command}» завершилась успешно.")
+            elif isinstance(command, str) and command in COMMANDS:
+                emit("note", f"Команда «{command}». {result.splitlines()[0]}")
+            else:
+                emit("note", "Команда отклонена проверкой безопасности.")
+            return result
 
         params = TOOL_PARAMS[name]
         for field in params.get("required", ()):
