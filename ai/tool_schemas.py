@@ -1,6 +1,7 @@
 """Схемы для Ollama. Правила выбора инструментов находятся в системных промптах."""
 
 
+from tools.apps import app_names
 from tools.terminal import COMMANDS
 
 
@@ -29,7 +30,7 @@ SEARCH_MEMORY_TOOL = _tool(
 RUN_AGENT_TOOL = _tool(
     "run_agent", "Работа в workspace. Создать Word, Excel, PowerPoint, Python-файл или черновик навыка, "
     "вставить картинку, показать список или переименовать файл. Проверить систему или Ollama "
-    "через разрешённую диагностическую команду. Поиск выполняй сам.",
+    "через разрешённую диагностическую команду. Открыть приложение Windows. Поиск выполняй сам.",
     {"task": _text("Полная задача на русском с именами, форматом, содержанием и уточнениями.")}, "task",
 )
 BROWSER_AGENT_TOOL = _tool(
@@ -78,6 +79,13 @@ _SLIDE = {
     },
 }
 
+APP_TOOL = _tool(
+    "open_app", "Открыть одно разрешённое приложение Windows с согласия пользователя. "
+    "Блокнот — notepad, Калькулятор — calculator, Проводник — explorer, VS Code — vscode.",
+    {"app": {"type": "string", "enum": app_names()}}, "app",
+)
+APP_TOOL["function"]["parameters"]["additionalProperties"] = False
+
 COMMAND_TOOL = _tool(
     "run_command", "Выполнить одну диагностическую команду после проверки и разрешения пользователя. "
     "dir показывает содержимое workspace, cd — путь, ver — версию системы.",
@@ -88,6 +96,7 @@ COMMAND_TOOL["function"]["parameters"]["additionalProperties"] = False
 TOOLS = [
     WEB_SEARCH_TOOL,
     COMMAND_TOOL,
+    APP_TOOL,
     _tool("create_docx", "Создать документ Word.", {
         "filename": _text("Имя .docx"),
         "title": _text("Заголовок"),

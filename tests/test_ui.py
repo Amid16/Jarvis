@@ -76,6 +76,27 @@ class ChatTest(unittest.TestCase):
         self.wait_for(lambda: self.window.command_dialog is not None)
         return self.window.command_dialog
 
+    def test_app_launch_requires_confirmation_in_chat(self):
+        provider = self.window.worker.jarvis.provider
+        self.chat.side_effect = lambda *a, **kw: provider._run_tool({
+            "function": {"name": "open_app", "arguments": {"app": "notepad"}}
+        })
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        exe = root / "notepad.exe"
+        exe.touch()
+        with patch("tools.apps.WINDOWS", True), patch("tools.apps._system_dir", return_value=root), \
+             patch("tools.apps.subprocess.Popen") as launch:
+            self.view.line.setPlainText("Открой Блокнот")
+            self.view.send.click()
+            self.wait_for(lambda: self.window.command_dialog is not None)
+            box = self.window.command_dialog
+            self.assertIn(str(exe), box.text())
+            launch.assert_not_called()
+            next(b for b in box.buttons() if b.text() == "Запустить один раз").click()
+            self.wait_for(self.view.line.isEnabled)
+            launch.assert_called_once()
+            self.assertIsNone(self.window.command_dialog)
+
     def test_terminal_approval_in_window(self):
         with patch("tools.terminal._execute", return_value="Подтверждённый результат") as execute:
             box = self.request_terminal()

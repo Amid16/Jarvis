@@ -392,7 +392,7 @@ class MainWindow(QMainWindow):
             return
         box = QMessageBox(self)
         self.command_dialog = box
-        box.setWindowTitle("JARVIS · Команда агента")
+        box.setWindowTitle("JARVIS · Подтверждение запуска")
         box.setIcon(QMessageBox.Icon.Question)
         box.setTextFormat(Qt.TextFormat.PlainText)
         box.setText(prompt)
@@ -411,7 +411,7 @@ class MainWindow(QMainWindow):
             box.deleteLater()
 
         box.finished.connect(finish)
-        self.view.set_status("Жду разрешения на команду")
+        self.view.set_status("Жду разрешения на запуск")
         box.show()
 
     def cancel_response(self):

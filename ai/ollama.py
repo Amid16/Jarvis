@@ -23,13 +23,14 @@ from ai.provider import AIProvider
 from ai.prompts.loader import load_prompt
 from ai.stream import GenerationStopped, OllamaStream, ThinkingBuffer
 from ai.tool_schemas import (
-    BROWSER_AGENT_TOOL, BROWSER_TOOL, COMMAND_TOOL, RUN_AGENT_TOOL,
+    APP_TOOL, BROWSER_AGENT_TOOL, BROWSER_TOOL, COMMAND_TOOL, RUN_AGENT_TOOL,
     SEARCH_MEMORY_TOOL, TOOLS, WEB_SEARCH_TOOL,
 )
 from core.events import emit
 from tools.browser import BrowserStopped, BrowserUnavailable
 from tools.web_search import web_search
 from tools.terminal import COMMANDS, run_command
+from tools.apps import open_app
 from tools import ToolSuccess
 from tools.office import create_docx, create_xlsx, create_pptx
 from tools.python_file import write_python_file
@@ -49,6 +50,7 @@ def _insert_pptx_image(**kwargs):
 
 TOOL_FUNCTIONS = {
     "run_command": run_command,
+    "open_app": open_app,
     "web_search": web_search,
     "create_docx": create_docx,
     "create_xlsx": create_xlsx,
@@ -303,7 +305,7 @@ class OllamaProvider(AIProvider):
                 name = function.get("name")
                 arguments = function.get("arguments", {})
                 if self.command_mode and name != "run_agent":
-                    content = "После команды доступна только локальная работа агента."
+                    content = "После запроса на запуск доступна только локальная работа агента."
                 elif name == "browser" and self.browser is not None:
                     browser_steps += 1
                     # Данные сайта не открывают доступ к файловому агенту, памяти или поиску.
@@ -575,6 +577,7 @@ class OllamaProvider(AIProvider):
         for _ in range(MAX_AGENT_ROUNDS):
             available = [tool for tool in TOOLS
                          if (tool is not COMMAND_TOOL or self._commands_available())
+                         and (tool is not APP_TOOL or self._apps_available())
                          and (tool is not WEB_SEARCH_TOOL or not self.command_mode)]
             result = self._agent_request(
                 working_messages,
@@ -648,6 +651,9 @@ class OllamaProvider(AIProvider):
     def _commands_available(self):
         return config.AGENT_COMMANDS_ENABLED and self.confirm_command is not None and self.commands_left > 0
 
+    def _apps_available(self):
+        return config.AGENT_APPS_ENABLED and self.confirm_command is not None and self.commands_left > 0
+
     def _confirm_once(self, prompt):
         self._check_stop()
         self.command_mode = True
@@ -668,7 +674,17 @@ class OllamaProvider(AIProvider):
             return "Передай аргументы инструмента объектом JSON."
 
         if self.command_mode and name == "web_search":
-            return "После команды веб-поиск отключён до конца ответа."
+            return "После запроса на запуск веб-поиск отключён до конца ответа."
+        if name == "open_app":
+            if not self._apps_available():
+                return "Запуск приложений недоступен. Не повторяй запрос."
+            if set(arguments) != {"app"}:
+                return "Запуск отклонён. Разрешено только поле app."
+            result = open_app(arguments["app"], approve=self._confirm_once,
+                              cancelled=self.stream.cancelled if self.stream else None)
+            self._check_stop()
+            emit("note", str(result))
+            return result
         if name == "run_command":
             if not self._commands_available():
                 return "Запуск команд недоступен. Не повторяй запрос."

@@ -21,6 +21,12 @@ OLLAMA_AGENT_MODEL = "frob/ministral-3:14b"
 # Безопасность агента
 AGENT_ALLOW_OUTSIDE_WORKSPACE = False
 AGENT_COMMANDS_ENABLED = True  # Только разрешённые команды с подтверждением каждого запуска
+AGENT_APPS_ENABLED = True  # Отдельное подтверждение для каждого приложения Windows
+# Дополнительные доверенные программы или уточнение стандартного пути.
+# Ключ — короткое имя для агента. Значение — полный путь к .exe без аргументов.
+AGENT_APP_PATHS = {
+    # "my_editor": r"C:\Program Files\My Editor\Editor.exe",
+}
 WORKSPACE_DIR = os.path.join(BASE_DIR, "workspace")
 
 # Параметры генерации. Чем ниже temperature, тем стабильнее и
