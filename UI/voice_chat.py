@@ -19,6 +19,8 @@ class VoiceChat(QObject):
         self.pending = None
         self.speaking = None
         self.responding = False
+        self.retrying = False
+        self.timed_out = False
         self.speaker = None
         self.resume = QTimer(self)
         self.resume.setSingleShot(True)
@@ -72,13 +74,29 @@ class VoiceChat(QObject):
         if self.window.closing:
             return
         self.pending = Event()
+        self.timed_out = False
         self.view.set_status("Включаю микрофон…")
         self.listen.emit(self.pending, not self.active)
 
     def progress(self, token, phase):
-        if token is self.pending:
-            self.view.set_status({"waiting": f"Жду «{VOICE_WAKE_WORD}»", "listening": "Слушаю…",
-                                  "recognizing": "Распознаю…"}[phase])
+        if token is not self.pending or self.window.closing:
+            return
+        if phase == "activated":
+            self.active = True
+            self.view.set_busy(True)
+        elif phase == "timeout":
+            self.timed_out = True
+            return
+        statuses = {
+            "waiting": f"Жду «{VOICE_WAKE_WORD}»",
+            "checking": "Проверяю обращение…",
+            "miss": f"Жду «{VOICE_WAKE_WORD}» в начале фразы",
+            "unclear": f"Не разобрал. Жду «{VOICE_WAKE_WORD}»",
+            "activated": "Слушаю вопрос…",
+            "listening": "Повторите вопрос…" if self.retrying else "Слушаю…",
+            "recognizing": "Распознаю…",
+        }
+        self.view.set_status(statuses[phase])
 
     def recognized(self, token, text, error):
         if token is not self.pending or self.window.closing:
@@ -101,6 +119,11 @@ class VoiceChat(QObject):
                 self.capture()
                 return
             text = request
+        if not text and not self.timed_out and not self.retrying:
+            self.retrying = True
+            self.capture()
+            return
+        self.retrying = False
         if not text or stop_phrase(text):
             self.stop()
             return
@@ -148,6 +171,7 @@ class VoiceChat(QObject):
             self.view.wake.setChecked(False)
         self.cancel_input()
         self.resume.stop()
+        self.retrying = False
         if self.speaking:
             self.speaking.set()
             self.clear_speaker()

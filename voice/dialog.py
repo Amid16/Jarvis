@@ -18,8 +18,11 @@ def wake_request(text):
         return None
     names = [re.escape(word)]
     if word.casefold() == "джарвис":
-        names.extend(["jarvis", "джарвисс"])
-    match = re.match(r'^\s*[«"“]?(?:' + "|".join(names) + r')(?!\w)[\s,.:;!?—–»"”-]*', text, re.I)
+        # Варианты транскрипции имени, включая разбивку на два слова.
+        names.extend([r"(?:джар|джер|жар|дар)[\s-]*в[ие](?:сс?|з)", r"jar[\s-]*vis"])
+    separator = r'[\s,.:;!?…—–«»“”"\-]*'
+    greeting = r"(?:(?:эй|привет|слушай|hey)(?!\w)" + separator + ")?"
+    match = re.match(separator + greeting + "(?:" + "|".join(names) + r")(?!\w)" + separator, text, re.I)
     return text[match.end():].strip() if match else None
 
 

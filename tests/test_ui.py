@@ -734,6 +734,42 @@ class ChatTest(unittest.TestCase):
         self.assertNotIn("Не обращай", str(self.chat.call_args))
         self.assertTrue(listen.call_args_list[0].args[1])
 
+    def test_wake_retry_does_not_require_name_twice(self):
+        modes = []
+
+        def listen(token, waiting, progress):
+            modes.append(waiting)
+            if waiting:
+                progress("miss")
+                progress("activated")
+                progress("recognizing")
+                return ""
+            progress("listening")
+            if len(modes) == 2:
+                return "Проверка"
+            progress("timeout")
+            return ""
+
+        core = self.window.worker.jarvis
+        with patch.object(core, "listen_phrase", side_effect=listen), patch.object(core, "speak") as speak:
+            self.view.wake.setChecked(True)
+            self.wait_for(lambda: speak.called)
+            self.assertEqual(modes, [True, False])
+            self.assertEqual(self.chat.call_args.kwargs["user_text"], "Проверка")
+            self.view.voice.click()
+
+    def test_voice_idle_timeout_does_not_retry(self):
+        def listen(token, waiting, progress):
+            progress("timeout")
+            return ""
+
+        core = self.window.worker.jarvis
+        with patch.object(core, "listen_phrase", side_effect=listen) as capture:
+            self.view.voice.click()
+            self.wait_for(self.view.line.isEnabled)
+            capture.assert_called_once()
+            self.chat.assert_not_called()
+
     def test_wake_word_alone_then_cancel_late_result(self):
         def listen(token, waiting, progress):
             if waiting:

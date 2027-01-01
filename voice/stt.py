@@ -109,17 +109,42 @@ class SpeechToText:
 
         return text.strip()
 
+    def _recognize(self, audio, cancelled, waiting):
+        # Короткое имя может целиком отфильтроваться вторым детектором речи.
+        # Без фильтра повторяем только поиск имени, не отправляем фоновый текст.
+        filters = [True, False] if waiting and len(audio) <= SAMPLE_RATE * 4 else [True]
+        for filtered in filters:
+            if cancelled.is_set():
+                return ""
+            segments, _ = self.model.transcribe(
+                audio, language="ru", beam_size=3 if waiting else 1,
+                condition_on_previous_text=False, vad_filter=filtered,
+                vad_parameters={"min_silence_duration_ms": 400},
+            )
+            parts = []
+            for segment in segments:
+                if cancelled.is_set():
+                    return ""
+                parts.append(segment.text.strip())
+            text = " ".join(parts).strip()
+            if text:
+                return text
+        return ""
+
     def listen_phrase(self, cancelled, waiting, progress):
-        """Слушает одну фразу. Во время распознавания микрофон уже закрыт."""
+        """При проверке имени продолжаем записывать начало следующей фразы."""
         from config import VOICE_IDLE_TIMEOUT
-        from voice.dialog import BLOCK, Phrase, RATE
+        from voice.dialog import BLOCK, Phrase, RATE, wake_request
 
         if cancelled.is_set():
             return ""
         phrase = Phrase()
-        blocks = Queue(maxsize=64)
+        # Во время проверки слова Whisper может занять несколько секунд.
+        blocks = Queue(maxsize=RATE * 15 // BLOCK)
 
         def receive(indata, frames, timestamp, status):
+            if cancelled.is_set():
+                raise sd.CallbackStop
             try:
                 blocks.put_nowait(indata.copy())
             except Full:
@@ -137,20 +162,29 @@ class SpeechToText:
                         raise OSError("Микрофон не передаёт звук.")
                     continue
                 last_audio = monotonic()
-                if phrase.feed(block):
+                if not phrase.feed(block):
+                    if not waiting and not phrase.frames and phrase.elapsed >= RATE * VOICE_IDLE_TIMEOUT:
+                        progress("timeout")
+                        return ""
+                    continue
+                if not waiting:
                     break
-                if not waiting and not phrase.frames and phrase.elapsed >= RATE * VOICE_IDLE_TIMEOUT:
+                progress("checking")
+                text = self._recognize(phrase.audio(), cancelled, True)
+                if cancelled.is_set():
                     return ""
+                request = wake_request(text)
+                if request:
+                    # Окно отделяет имя от вопроса при обработке результата.
+                    return text
+                phrase = Phrase()
+                last_audio = monotonic()
+                if request is None:
+                    progress("miss" if text else "unclear")
+                else:
+                    waiting = False
+                    progress("activated")
         if cancelled.is_set():
             return ""
         progress("recognizing")
-        segments, _ = self.model.transcribe(
-            phrase.audio(), language="ru", beam_size=1, condition_on_previous_text=False,
-            vad_filter=True, vad_parameters={"min_silence_duration_ms": 400},
-        )
-        parts = []
-        for segment in segments:
-            if cancelled.is_set():
-                return ""
-            parts.append(segment.text.strip())
-        return " ".join(parts).strip()
+        return self._recognize(phrase.audio(), cancelled, False)
