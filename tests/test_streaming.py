@@ -137,118 +137,25 @@ class StreamWindowTest(unittest.TestCase):
         self.assertTrue(self.view.stop_response.isVisible())
         self.assertEqual(self.view.streaming.body.toPlainText(), "При")
 
-    def test_narration_handles_split_markdown_and_numbers(self):
-        from UI.narration import Narration
-        stream = Narration()
-        stream.add("**Добрый ")
-        self.assertEqual(stream.take(timed=True), "")
-        stream.add("день**! Время 18:47, число 3.")
-        self.assertEqual(stream.take(), "Добрый день!")
-        self.assertEqual(stream.take(), "")
-        stream.add("14. [Подробнее](https://example.org)")
-        self.assertEqual(stream.take(), "Время 18:47, число 3.14.")
-        self.assertEqual(stream.take(final=True), "Подробнее")
-        self.assertEqual(stream.take(final=True), "")
-
-    def test_voice_synthesis_failure_does_not_stop_text_stream(self):
-        self.server.parts = [{"message": {"content": "Начало."}}, None,
-                             {"message": {"content": " Конец."}, "done": True}]
-        core = self.window.worker.jarvis
-        with patch.object(core, "listen_phrase", return_value="Вопрос"), \
-             patch.object(core, "speak", side_effect=OSError("Нет звука")) as speak, \
-             patch.object(self.view, "warn") as warn:
-            self.view.voice.click()
-            self.wait(lambda: self.window.voice_chat.playback_error)
-            self.assertFalse(warn.called)
-            self.server.resume.set()
-            self.wait(lambda: warn.called)
-            self.assertEqual(self.view.findChild(Message, "assistant").toPlainText(), "Начало. Конец.")
-            speak.assert_called_once()
-            self.assertFalse(self.window.voice_chat.active)
-
-    def test_voice_starts_before_http_done_and_never_repeats(self):
+    def test_voice_reads_complete_answer_once_after_generation(self):
         self.server.parts = [
-            {"message": {"thinking": "Скрытый текст"}},
-            {"message": {"content": "При"}},
-            {"message": {"content": "вет, **мир**!"}},
+            {"message": {"thinking": "Рассуждение"}},
+            {"message": {"content": "Первая фраза."}},
             None,
-            {"message": {"content": " Встреча в 18:47"}},
-            {"message": {}, "done": True},
+            {"message": {"content": " **Вторая** фраза."}, "done": True},
         ]
         core = self.window.worker.jarvis
-        release = threading.Event()
-        self.addCleanup(release.set)
-        def play(text, *, cancelled):
-            if text == "Привет, мир!":
-                release.wait(5)
-        with patch.object(core, "listen_phrase", side_effect=["Вопрос", "Стоп"]) as listen, \
-             patch.object(core, "speak", side_effect=play) as speak:
-            self.view.voice.click()
-            self.wait(lambda: speak.called)
-            self.assertTrue(self.window.voice_chat.responding)
-            self.assertEqual(speak.call_args.args[0], "Привет, мир!")
-            self.server.resume.set()
-            self.wait(lambda: not self.window.voice_chat.responding)
-            self.assertEqual(listen.call_count, 1)
-            release.set()
-            self.wait(self.view.line.isEnabled)
-            self.assertEqual([c.args[0] for c in speak.call_args_list], ["Привет, мир!", "Встреча в 18:47"])
-            self.assertEqual(listen.call_count, 2)
-
-    def test_voice_slow_generation_reads_complete_words_then_waits(self):
-        self.server.parts = [
-            {"message": {"content": "Это только нач"}},
-            None,
-            {"message": {"content": "ало ответа."}, "done": True},
-        ]
-        core = self.window.worker.jarvis
-        with patch.object(core, "listen_phrase", side_effect=["Вопрос", "Стоп"]) as listen, \
+        with patch.object(core, "listen_phrase", side_effect=["Вопрос", "Стоп"]), \
              patch.object(core, "speak") as speak:
             self.view.voice.click()
-            self.wait(lambda: speak.called)
-            self.assertEqual(speak.call_args.args[0], "Это только")
+            self.wait(lambda: self.view.streaming and self.view.streaming.body)
+            self.assertEqual(self.view.streaming.body.toPlainText(), "Первая фраза.")
             QTest.qWait(400)
-            self.assertEqual(listen.call_count, 1)
+            speak.assert_not_called()
             self.server.resume.set()
             self.wait(self.view.line.isEnabled)
-            self.assertEqual([c.args[0] for c in speak.call_args_list], ["Это только", "начало ответа."])
-
-    def test_voice_stop_cancels_audio_and_pending_text(self):
-        self.server.parts = [{"message": {"content": "Первая фраза. Вторая фраза."}}, None]
-        core = self.window.worker.jarvis
-        def play(text, *, cancelled):
-            cancelled.wait(4)
-        with patch.object(core, "listen_phrase", return_value="Вопрос") as listen, \
-             patch.object(core, "speak", side_effect=play) as speak:
-            self.view.voice.click()
-            self.wait(lambda: speak.called)
-            token = speak.call_args.kwargs["cancelled"]
-            self.view.stop_response.click()
-            self.assertTrue(token.is_set())
-            self.wait(self.view.line.isEnabled)
-            self.assertFalse(self.window.voice_chat.active)
             speak.assert_called_once()
-            listen.assert_called_once()
-
-    def test_voice_reset_discards_intro_and_ignores_late_completion(self):
-        core = self.window.worker.jarvis
-        self.server.parts = [{"message": {"thinking": "План"}}, None,
-                             {"message": {"content": "Итог."}, "done": True}]
-        def play(text, *, cancelled):
-            if text == "Смотрю.":
-                cancelled.wait(4)
-        with patch.object(core, "listen_phrase", side_effect=["Вопрос", "Стоп"]), \
-             patch.object(core, "speak", side_effect=play) as speak:
-            self.view.voice.click()
-            self.wait(self.server.received.is_set)
-            self.window.on_delta("content", "Смотрю. Лишнее")
-            self.wait(lambda: speak.called)
-            token = speak.call_args.kwargs["cancelled"]
-            self.window.on_delta("reset", "")
-            self.assertTrue(token.is_set())
-            self.server.resume.set()
-            self.wait(self.view.line.isEnabled)
-            self.assertEqual([c.args[0] for c in speak.call_args_list], ["Смотрю.", "Итог."])
+            self.assertEqual(speak.call_args.args[0], "Первая фраза. Вторая фраза.")
 
     def test_pasted_screenshot_reaches_chat_once_as_pixels_with_its_question(self):
         image = QImage(512, 288, QImage.Format.Format_RGB32)

@@ -119,7 +119,7 @@ class JarvisWorker(QObject):
             self.browser_ready.emit("")
 
     @pyqtSlot(str, object)
-    def enqueue_speech(self, text, cancelled):
+    def speak(self, text, cancelled):
         self.voice_pool.submit(self._play, text, cancelled)
 
     def _play(self, text, cancelled):
@@ -222,7 +222,7 @@ class MainWindow(QMainWindow):
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.start)
         self.send_requested.connect(self.worker.send)
-        self.speech_requested.connect(self.worker.enqueue_speech)
+        self.speech_requested.connect(self.worker.speak)
         self.worker.speech_done.connect(self.on_speech_done)
         self.worker.delta_ready.connect(self.on_delta)
         self.switch_requested.connect(self.worker.switch)
@@ -370,8 +370,6 @@ class MainWindow(QMainWindow):
             self.worker.gate.respond(decision, ticket)
 
     def cancel_response(self):
-        if self.voice_chat.responding:
-            self.voice_chat.cancel_playback()
         self.worker.stream.cancel()
         self.worker.gate.respond("stop")
         self.view.stop_response.setEnabled(False)
@@ -383,17 +381,12 @@ class MainWindow(QMainWindow):
         if kind == "content" and self.view.status.text() != "Пишу ответ…":
             self.view.set_status("Пишу ответ…")
         self.view.add_delta(kind, text)
-        self.voice_chat.delta(kind, text)
 
     def on_reply(self, key, reply):
         self.current = key
         answer = self.view.finish_reply(reply.kind, reply.text)
         if self.voice_chat.responding:
-            if self.worker.stream.cancelled.is_set():
-                self.voice_chat.responding = False
-                self.voice_chat.stop()
-            else:
-                self.voice_chat.reply(reply, answer)
+            self.voice_chat.reply(reply, answer)
         else:
             self.on_ready()
         self.refresh_history()
