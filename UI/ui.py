@@ -12,6 +12,7 @@ from PyQt6.QtSvg import QSvgRenderer
 from UI.attachments import IMAGE_FILTER, MAX_IMAGES, ImageStrip, prepare_image
 from UI.theme import Theme
 from UI.history import ChatList
+from config import VOICE_WAKE_WORD
 from UI.browser_panel import BrowserPanel
 from UI.browser_view import BrowserPane, BrowserPreview
 from PyQt6.QtWidgets import (
@@ -42,6 +43,7 @@ PATHS = {
     "tune": "M3 7h3m5 0h10M3 17h10m5 0h3M11 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0"
             "M18 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0",
     "plus": "M4 12h16M12 4v16",
+    "wave": "M3 10v4m4-8v12m5-15v18m5-15v12m4-8v4",
     "mic": "M9 6a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0ZM5 11v1a7 7 0 0 0 14 0v-1M12 19v3",
     "stop": "M6 6h12v12H6Z",
     "speaker": "M3 9h4l5-4v14l-5-4H3ZM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13",
@@ -382,6 +384,7 @@ class ChatView(QWidget):
     HISTORY_PAGE_SIZE = 60
 
     speech_requested = pyqtSignal(object, str)
+    availability_changed = pyqtSignal()
     source_requested = pyqtSignal(object)
 
     def __init__(self, user_name):
@@ -560,6 +563,9 @@ class ChatView(QWidget):
         self.show_hints.setCheckable(True)
         self.show_hints.setChecked(True)
         self.show_hints.toggled.connect(self._update_layout)
+        self.wake = menu.addAction(f"Слушать слово «{VOICE_WAKE_WORD}»")
+        self.wake.setCheckable(True)
+        self.wake.setToolTip("Микрофон будет ждать обращения до отключения или закрытия окна")
         self.options.clicked.connect(lambda: self._popup(menu, self.options))
 
     def _build_header(self, main):
@@ -571,6 +577,11 @@ class ChatView(QWidget):
         header.addWidget(label("/", "title"))
         self.title = ElidedLabel("title", "Новый чат")
         header.addWidget(self.title, 1)
+        self.voice = self.button("wave", "Голосовой чат (Ctrl+Shift+Space). Остановить — Esc",
+                                 " Голосовой чат", "tools", 17)
+        self.voice.setCheckable(True)
+        self.voice.toggled.connect(lambda checked: self._fit_chat())
+        header.addWidget(self.voice)
         self.browser = self.button("globe", "Показать или скрыть браузер (Ctrl+Shift+B)", " Браузер", "tools", 16)
         self.browser.setCheckable(True)
         header.addWidget(self.browser)
@@ -614,7 +625,8 @@ class ChatView(QWidget):
         self.send = self.button("enter", "Отправить (Enter)", style="send", size=17)
         self.stop_response = self.button("stop", "Остановить ответ (Esc)", style="send", size=18)
         self.set_generating(False)
-        QShortcut("Esc", self, activated=self.stop_response.click)
+        self.escape = QShortcut("Esc", self)
+        QShortcut("Ctrl+Shift+Space", self, activated=self.voice.click)
         field.addWidget(self.send)
         field.addWidget(self.stop_response)
         outer.addWidget(self.composer)
@@ -795,6 +807,10 @@ class ChatView(QWidget):
 
     def _fit_chat(self):
         width = self.chat_column.width()
+        talking = self.voice.isChecked()
+        self.theme.bind(self.voice, "stop" if talking else "wave", "danger" if talking else "secondary")
+        self.voice.setText((" Завершить" if talking else " Голосовой чат") if width >= 580 else "")
+        self.voice.setFixedWidth(137 if width >= 580 else 32)
         self.browser.setText(" Браузер" if width >= 465 else "")
         self.browser.setFixedWidth(93 if width >= 465 else 32)
         full_tools = width >= (540 if not self.read_tab.isHidden() else 410)
@@ -825,6 +841,7 @@ class ChatView(QWidget):
         self.theme.bind(self.mic, "stop" if recording else "mic", "danger" if recording else "icon")
         self.mic.setToolTip("Завершить запись" if recording else "Диктовать")
         self._update_controls()
+        self.availability_changed.emit()
         if not busy and not recording:
             self.line.setFocus()
 
@@ -907,9 +924,11 @@ class ChatView(QWidget):
         if self._empty and role == "user" and text:
             self.title.set_full_text(text.splitlines()[0][:80])
         self.set_empty(False)
-        self.messages.addWidget(self._message_widget(role, text))
+        widget = self._message_widget(role, text)
+        self.messages.addWidget(widget)
         self._follow = True
         self._scroll_if_following()
+        return widget
 
     def _message_widget(self, role, text):
         if role == "images":
@@ -974,13 +993,15 @@ class ChatView(QWidget):
                 self._show_browser_steps(steps)
         self.set_generating(False)
         role = "assistant" if kind in ("chat", "stopped") else kind
-        if self.streaming is not None:
-            self.streaming.finish(role, text)
+        answer = self.streaming
+        if answer is not None:
+            answer.finish(role, text)
             self.streaming = None
         elif text and kind != "empty":
-            self.append_message(role, text)
+            answer = self.append_message(role, text)
         if kind == "stopped":
             self.append_message("note", "Ответ остановлен.")
+        return answer
 
     def _track_scroll(self, value):
         bar = self.scroll.verticalScrollBar()

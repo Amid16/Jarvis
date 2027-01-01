@@ -17,6 +17,7 @@ from core.jarvis import Jarvis, Reply, message_text
 from memory.chat_history import ChatHistory
 from tools.browser import BrowserGate, BrowserSession, BrowserUnavailable, origin
 from UI.ui import ChatView
+from UI.voice_chat import VoiceChat
 
 
 STATUS_TEXT = {
@@ -36,6 +37,8 @@ class JarvisWorker(QObject):
     reply_ready = pyqtSignal(int, object)
     delta_ready = pyqtSignal(str, str)
     speech_done = pyqtSignal(object, str)
+    voice_progress = pyqtSignal(object, str)
+    phrase_ready = pyqtSignal(object, str, str)
     event_received = pyqtSignal(object)
     memories_ready = pyqtSignal(list)
     recording_started = pyqtSignal()
@@ -49,7 +52,7 @@ class JarvisWorker(QObject):
         super().__init__()
         self.jarvis = None
         self.stream = OllamaStream(self.delta_ready.emit)
-        self.voice_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="silero")
+        self.voice_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice")
         self.gate = BrowserGate(self.browser_event.emit)
         self.browser = BrowserSession(self.gate, browser_call)
 
@@ -136,8 +139,24 @@ class JarvisWorker(QObject):
         except Exception as error:
             self.failed.emit(f"Не удалось открыть память. {error}")
 
+    @pyqtSlot(object, bool)
+    def listen_phrase(self, token, waiting):
+        self.voice_pool.submit(self._listen_phrase, token, waiting)
+
+    def _listen_phrase(self, token, waiting):
+        try:
+            if token.is_set():
+                return
+            text = self.jarvis.listen_phrase(token, waiting, lambda phase: self.voice_progress.emit(token, phase))
+            self.phrase_ready.emit(token, text, "")
+        except Exception as error:
+            self.phrase_ready.emit(token, "", f"Проверьте микрофон и faster-whisper.\n{error}")
+
     @pyqtSlot(bool)
     def dictate(self, finish):
+        self.voice_pool.submit(self._dictate, finish)
+
+    def _dictate(self, finish):
         try:
             if finish:
                 self.dictated.emit(self.jarvis.stop_listening())
@@ -247,14 +266,15 @@ class MainWindow(QMainWindow):
         # При ожидании человека цикл событий рабочего потока занят.
         # Ответ пробуждает Condition напрямую, без очереди рабочего потока.
         self.view.browser_panel.response.connect(self.browser_response)
+        self.voice_chat = VoiceChat(self)
         self.thread.start()
 
     def on_ready(self):
         self.initialized = True
         if not self.closing:
             self.recording = False
-            self.view.set_busy(False)
             self.view.set_status("Готов", ready=True)
+            self.view.set_busy(False)
 
     def refresh_history(self):
         self.search_timer.stop()
@@ -327,6 +347,9 @@ class MainWindow(QMainWindow):
         self.stop_speech()
         self.view.line.clear()
         self.view.attachments.set_images(())
+        self.send_message(text, images)
+
+    def send_message(self, text, images):
         self.worker.stream.reset()
         self.worker.gate.reset()
         self.view.browser_panel.reset()
@@ -361,11 +384,17 @@ class MainWindow(QMainWindow):
 
     def on_reply(self, key, reply):
         self.current = key
-        self.view.finish_reply(reply.kind, reply.text)
-        self.on_ready()
+        answer = self.view.finish_reply(reply.kind, reply.text)
+        if self.voice_chat.responding:
+            self.voice_chat.reply(reply, answer)
+        else:
+            self.on_ready()
         self.refresh_history()
 
     def toggle_speech(self, answer, text):
+        if self.voice_chat.speaker is answer and self.voice_chat.speaking:
+            self.voice_chat.speaking.set()
+            return
         if self.playing is answer:
             self.stop_speech()
             return
@@ -374,6 +403,7 @@ class MainWindow(QMainWindow):
         self.stop_speech()
         if text.strip():
             self.playing = answer
+            self.voice_chat.sync()
             self.speech_cancel = Event()
             answer.set_playing(True)
             self.view.set_status("Готовлю озвучку…")
@@ -385,6 +415,7 @@ class MainWindow(QMainWindow):
             self.playing.set_playing(False)
             self.playing = self.speech_cancel = None
             self.view.set_status("Готов", ready=True)
+            self.voice_chat.sync()
 
     def on_speech_done(self, cancelled, error):
         if cancelled is self.speech_cancel and not self.closing:
@@ -524,6 +555,7 @@ class MainWindow(QMainWindow):
         event.ignore()
         if not self.closing:
             self.closing = True
+            self.voice_chat.stop(disarm=True)
             self.stop_speech()
             self.worker.stream.cancel()
             self.worker.gate.respond("stop")

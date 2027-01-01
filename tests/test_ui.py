@@ -704,6 +704,91 @@ class ChatTest(unittest.TestCase):
         self.assertTrue(self.embed.called)
         self.assertNotIn("Пользователь изучает Python", str(self.chat.call_args.args[0]))
 
+    def test_voice_chat_answers_out_loud_and_listens_again(self):
+        core = self.window.worker.jarvis
+        with patch.object(core, "listen_phrase", side_effect=["Первый", "Второй", "Стоп."]) as listen, \
+             patch.object(core, "speak") as speak:
+            self.view.voice.click()
+            self.wait_for(lambda: listen.call_count == 3 and self.view.line.isEnabled())
+        self.assertEqual(self.chat.call_count, 2)
+        self.assertEqual([call.args[0] for call in speak.call_args_list], ["Ответ"] * 2)
+        self.assertEqual([t.question for t in core.history.load(self.window.current)], ["Первый", "Второй"])
+        self.assertFalse(self.view.voice.isChecked())
+        self.assertTrue(self.view.findChild(Message, "assistant"))
+
+    def test_wake_word_rejects_background_and_keeps_draft(self):
+        core = self.window.worker.jarvis
+        self.view.line.setPlainText("Черновик")
+        with patch.object(core, "listen_phrase", side_effect=["Не обращай внимания", "Джарвис, Привет", "Стоп"]) as listen, \
+             patch.object(core, "speak") as speak:
+            self.view.wake.setChecked(True)
+            self.assertFalse(self.view.voice.isEnabled())
+            self.assertEqual(self.view.line.toPlainText(), "Черновик")
+            self.assertFalse(listen.called)
+            self.view.line.clear()
+            self.wait_for(lambda: speak.called)
+            self.view.voice.click()
+            self.view.wake.setChecked(False)
+        self.chat.assert_called_once()
+        self.assertEqual(self.chat.call_args.kwargs["user_text"], "Привет")
+        self.assertNotIn("Не обращай", str(self.chat.call_args))
+        self.assertTrue(listen.call_args_list[0].args[1])
+
+    def test_wake_word_alone_then_cancel_late_result(self):
+        def listen(token, waiting, progress):
+            if waiting:
+                return "Джарвис!"
+            progress("listening")
+            token.wait(2)
+            return "Запоздалый запрос"
+
+        core = self.window.worker.jarvis
+        with patch.object(core, "listen_phrase", side_effect=listen):
+            self.view.wake.setChecked(True)
+            self.wait_for(lambda: self.view.status.text() == "Слушаю…")
+            self.assertTrue(self.view.voice.isChecked())
+            self.window.voice_chat.escape()
+            self.wait_for(self.view.line.isEnabled)
+            QTest.qWait(50)
+            self.assertFalse(self.view.wake.isChecked())
+            self.chat.assert_not_called()
+
+    def test_close_cancels_wake_listener(self):
+        def listen(token, waiting, progress):
+            progress("waiting")
+            token.wait(5)
+            return "Джарвис, привет"
+
+        core = self.window.worker.jarvis
+        with patch.object(core, "listen_phrase", side_effect=listen):
+            self.view.wake.setChecked(True)
+            self.wait_for(lambda: self.view.status.text().startswith("Жду"))
+            token = self.window.voice_chat.pending
+            self.close_window()
+            self.assertTrue(token.is_set())
+            self.chat.assert_not_called()
+
+    def test_voice_playback_error_keeps_text(self):
+        core = self.window.worker.jarvis
+        with patch.object(core, "listen_phrase", return_value="Вопрос"), \
+             patch.object(core, "speak", side_effect=OSError("Нет звука")), \
+             patch.object(self.view, "warn") as warn:
+            self.view.voice.click()
+            self.wait_for(lambda: warn.called)
+            self.assertEqual(self.view.findChild(Message, "assistant").toPlainText(), "Ответ")
+            self.assertTrue(self.view.line.isEnabled())
+            self.assertFalse(self.view.voice.isChecked())
+
+    def test_voice_microphone_error_stops_mode(self):
+        core = self.window.worker.jarvis
+        with patch.object(core, "listen_phrase", side_effect=OSError("Нет звука")), \
+             patch.object(self.view, "warn") as warn:
+            self.view.voice.click()
+            self.wait_for(lambda: warn.called)
+            self.assertFalse(self.view.voice.isChecked())
+            self.assertTrue(self.view.line.isEnabled())
+            self.chat.assert_not_called()
+
     def test_dictation_inserts_text_without_sending(self):
         with patch("core.jarvis.Jarvis.start_listening"), \
              patch("core.jarvis.Jarvis.stop_listening", return_value="Тест"):

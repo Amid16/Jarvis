@@ -1,3 +1,6 @@
+from queue import Empty, Full, Queue
+from time import monotonic
+
 import numpy as np
 import sounddevice as sd
 from faster_whisper import WhisperModel
@@ -105,3 +108,49 @@ class SpeechToText:
         )
 
         return text.strip()
+
+    def listen_phrase(self, cancelled, waiting, progress):
+        """Слушает одну фразу. Во время распознавания микрофон уже закрыт."""
+        from config import VOICE_IDLE_TIMEOUT
+        from voice.dialog import BLOCK, Phrase, RATE
+
+        if cancelled.is_set():
+            return ""
+        phrase = Phrase()
+        blocks = Queue(maxsize=64)
+
+        def receive(indata, frames, timestamp, status):
+            try:
+                blocks.put_nowait(indata.copy())
+            except Full:
+                pass
+
+        with sd.InputStream(samplerate=RATE, channels=1, dtype="float32",
+                            blocksize=BLOCK, callback=receive) as stream:
+            progress("waiting" if waiting else "listening")
+            last_audio = monotonic()
+            while not cancelled.is_set():
+                try:
+                    block = blocks.get(timeout=0.1)
+                except Empty:
+                    if not stream.active or monotonic() - last_audio > 3:
+                        raise OSError("Микрофон не передаёт звук.")
+                    continue
+                last_audio = monotonic()
+                if phrase.feed(block):
+                    break
+                if not waiting and not phrase.frames and phrase.elapsed >= RATE * VOICE_IDLE_TIMEOUT:
+                    return ""
+        if cancelled.is_set():
+            return ""
+        progress("recognizing")
+        segments, _ = self.model.transcribe(
+            phrase.audio(), language="ru", beam_size=1, condition_on_previous_text=False,
+            vad_filter=True, vad_parameters={"min_silence_duration_ms": 400},
+        )
+        parts = []
+        for segment in segments:
+            if cancelled.is_set():
+                return ""
+            parts.append(segment.text.strip())
+        return " ".join(parts).strip()

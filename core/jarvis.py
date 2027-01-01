@@ -655,3 +655,7 @@ class Jarvis:
         if self._stt is not None:
             self._stt.cancel()
             self._voice_done()
+
+    def listen_phrase(self, cancelled, waiting, progress):
+        """Распознаёт реплику для голосового чата без ручной остановки."""
+        return self._get_stt().listen_phrase(cancelled, waiting, progress)
