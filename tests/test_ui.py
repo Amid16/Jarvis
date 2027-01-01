@@ -563,6 +563,74 @@ class ChatTest(unittest.TestCase):
             self.assertIn("«пример.png»", self.view.line.toPlainText())
             self.assertEqual(len(self.view.attachments.images), 1)
 
+    def test_chat_folders_pin_and_search(self):
+        self.send("Первый")
+        first = self.window.current
+        self.view.new_chat.click()
+        self.wait_for(self.view.line.isEnabled)
+        self.send("Второй")
+        history = self.view.history
+        self.wait_for(lambda: history.count() == 2)
+        with patch("UI.history.QInputDialog.getText", return_value=("Работа", True)):
+            self.view.new_folder.click()
+        self.wait_for(lambda: bool(history.folders))
+        folder = next(iter(history.folders))
+        self.window.organize("move", first, folder)
+        self.wait_for(lambda: history.count() == 4 and history.item(1).text() == "Первый")
+        self.window.organize("pin", first, True)
+        self.wait_for(lambda: history.item(1).data(Qt.ItemDataRole.UserRole + 1) == "pin")
+        history.activate(history.item(0))
+        self.assertTrue(history.item(1).isHidden())
+        self.view.search.setText("первый")
+        self.wait_for(lambda: history.count() == 2)
+        self.assertFalse(history.item(1).isHidden())
+        self.assertEqual(history.item(1).text(), "Первый")
+        history.activate(history.item(1))
+        self.wait_for(lambda: self.window.current == first)
+        self.assertEqual(self.view.findChild(Message, "user").toPlainText(), "Первый")
+
+    def test_context_menu_moves_chat_and_removes_only_folder(self):
+        from PyQt6.QtWidgets import QMenu, QMessageBox
+        self.send("Проект")
+        history = self.view.history
+        self.wait_for(lambda: history.count() == 1)
+
+        def choose_new_folder(menu, pos):
+            menu.actions()[1].menu().actions()[-1].trigger()
+
+        with patch.object(QMenu, "exec", choose_new_folder), patch(
+            "UI.history.QInputDialog.getText", return_value=("Работа", True)
+        ):
+            history.context_menu(history.visualItemRect(history.item(0)).center())
+        self.wait_for(lambda: history.count() == 2)
+        self.assertIn("Работа", history.item(0).text())
+        with patch.object(QMenu, "exec", lambda menu, pos: menu.actions()[-1].trigger()), patch.object(
+            QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes
+        ):
+            history.context_menu(history.visualItemRect(history.item(0)).center())
+        self.wait_for(lambda: history.count() == 1)
+        self.assertEqual(history.item(0).text(), "Проект")
+        self.assertTrue(self.window.current)
+
+    def test_delete_chat_requires_confirmation_and_clears_draft(self):
+        from PyQt6.QtWidgets import QMessageBox
+        self.send("Удалить меня")
+        key = self.window.current
+        self.view.line.setPlainText("Черновик")
+        history = self.view.history
+        self.wait_for(lambda: history.count() == 1)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+            QTest.keyClick(history, Qt.Key.Key_Delete)
+        self.assertEqual(self.window.current, key)
+        self.assertTrue(history.isEnabled())
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            QTest.keyClick(history, Qt.Key.Key_Delete)
+        self.wait_for(lambda: history.count() == 0)
+        self.assertFalse(self.window.current)
+        self.assertTrue(self.view.heading.isVisible())
+        self.assertEqual(self.view.line.toPlainText(), "")
+        self.assertNotIn(key, self.window.drafts)
+
     def test_history_and_context(self):
         self.send("Первый вопрос")
         self.view.line.setPlainText("черновик")

@@ -65,6 +65,76 @@ class HistoryTest(unittest.TestCase):
         ])
         return core.handle_message("Выполни задачу")
 
+    def test_console_organization_and_confirmation(self):
+        from main import manage_chats
+        core = self.start()
+        self.responses.append(response("Ответ"))
+        core.handle_message("Пример")
+        key = core.chat_id
+        with patch("builtins.print"):
+            self.assertTrue(manage_chats(core, "создай папку чатов Python"))
+            folder = core.history.folders()[0][0]
+            manage_chats(core, f"перемести чат {key} в папку {folder}")
+            manage_chats(core, f"закрепи чат {key}")
+            with patch("builtins.input", return_value="нет"):
+                manage_chats(core, f"удали чат {key}")
+            self.assertEqual(core.history.chat_rows(), [(key, "Пример", 1, folder)])
+            with patch("builtins.input", return_value="да"):
+                manage_chats(core, f"удали чат {key}")
+            self.assertFalse(core.list_chats())
+            self.assertFalse(manage_chats(core, "Объясни, как работает чат"))
+
+    def test_pins_folders_search_and_restart(self):
+        history = ChatHistory("window", self.path)
+        history.append(Turn("Первый", "ответ", "chat", [], []))
+        first = history.current
+        history.select(0)
+        history.append(Turn("Второй", "ответ", "chat", [], []))
+        second = history.current
+        history.organize("pin", first, True)
+        history.organize("create_folder", first, "  Учёба ")
+        folder, name = history.folders()[0]
+        self.assertEqual(name, "Учёба")
+        history.organize("move", second, folder)
+        with self.assertRaises(ValueError):
+            history.organize("create_folder", 0, "УЧЁБА")
+        history.organize("rename_folder", folder, "Школа")
+        history.close()
+        history = ChatHistory("window", self.path)
+        self.addCleanup(history.close)
+        self.assertEqual(history.current, second)
+        self.assertEqual(history.folders(), [(folder, "Школа")])
+        self.assertEqual(history.chat_rows("ОТВЕТ"), [
+            (first, "Первый", 1, folder), (second, "Второй", 0, folder)])
+        history.organize("move", second, None)
+        history.organize("delete_folder", folder)
+        self.assertEqual(history.chat_rows(), [
+            (first, "Первый", 1, None), (second, "Второй", 0, None)])
+        history.organize("pin", first, False)
+        self.assertEqual(history.list_chats()[0][0], second)
+
+    def test_delete_resets_current_and_cascades_without_touching_other_chats(self):
+        core = self.start()
+        self.responses.extend([response("Старое"), response("Новое")])
+        core.handle_message("Первый")
+        first = core.chat_id
+        core.new_chat()
+        core.handle_message("Второй")
+        second = core.chat_id
+        core.history.append(Turn("Фото", "Ответ", "chat", [], [], (b"png",), "мысли"))
+        core.organize_chats("pin", second, True)
+        core.organize_chats("delete", second)
+        self.assertEqual(core.chat_id, 0)
+        self.assertFalse(core.transcript)
+        self.assertNotIn("Второй", str(core.conversation.messages))
+        self.assertEqual(core.list_chats(), [(first, "Первый")])
+        for table in ("turn_images", "turn_thinking", "chat_settings"):
+            self.assertEqual(core.history.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+        core.history.append(Turn("Третий", "Ответ", "chat", [], []))
+        self.assertGreater(core.chat_id, second)
+        core.open_chat(first)
+        self.assertIn(("user", "Первый"), core.transcript)
+
     def test_saved_thinking_is_separate_from_images_notes_and_agent_context(self):
         history = ChatHistory("window", self.path)
         self.addCleanup(history.close)

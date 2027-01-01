@@ -156,6 +156,19 @@ class Jarvis:
         with self._lock:
             return self.history.list_chats(query)
 
+    def chat_sidebar(self, query=""):
+        with self._lock:
+            return self.history.chat_rows(query), self.history.folders()
+
+    def organize_chats(self, action, key, value=None):
+        with self._lock:
+            deleting_current = action == "delete" and key == self.chat_id
+            self.history.organize(action, key, value)
+            if deleting_current:
+                self._analysis_due = False
+                self._pending_forget = None
+                self._restore_chat(0)
+
     def _restore_chat(self, chat_id):
         """Разделяем видимую историю, контекст модели и подтверждённые действия."""
         conversation = Conversation(

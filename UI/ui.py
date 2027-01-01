@@ -11,11 +11,12 @@ from PyQt6.QtGui import (
 from PyQt6.QtSvg import QSvgRenderer
 from UI.attachments import IMAGE_FILTER, MAX_IMAGES, ImageStrip, prepare_image
 from UI.theme import Theme
+from UI.history import ChatList
 from UI.browser_panel import BrowserPanel
 from UI.browser_view import BrowserPane, BrowserPreview
 from PyQt6.QtWidgets import (
-    QApplication, QSplitter, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
+    QApplication, QSplitter, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
     QTextBrowser, QTextEdit, QVBoxLayout, QWidget,
 )
 
@@ -54,6 +55,7 @@ PATHS = {
              "M12 2.5a15 15 0 0 1 0 19 15 15 0 0 1 0-19Z",
     "code": "M7 7l-5 5 5 5m10-10 5 5-5 5M14 4l-4 16",
     "idea": "M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9ZM10 21h4",
+    "pin": "M14 3l7 7-3 1-4 4v4l-9-9h4l4-4zM10 14l-7 7",
     "chat": "M21 11.5a9 9 0 0 1-13 8L3 21l1.5-5A9 9 0 1 1 21 11.5Z",
     "more": "M5 12h.2M12 12h.2M19 12h.2",
     "logo": "M12 2 21 7v10l-9 5-9-5V7ZM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5v5l-4.5 2.5-4.5-2.5V9.5l9-5",
@@ -94,7 +96,7 @@ QFrame#sidebar { background: $sidebar; border-right: 1px solid $line; }
 QLabel#brand { font-weight: 600; font-size: 15px; color: $heading; }
 QLabel#status { color: $muted; font-size: 12px; }
 QLabel#title, QLabel#note { color: $muted; font-size: 14px; }
-QLabel#section { color: $muted; font-size: 12px; padding: 18px 9px 5px; }
+QLabel#section { color: $muted; font-size: 12px; padding: 0 9px; }
 QLabel#heading { font-size: 27px; font-weight: 600; color: $heading; }
 QLabel#footnote { color: $muted; font-size: 12px; }
 QLabel#avatar { background: $selected; border-radius: 14px; color: $heading; font-weight: 600; }
@@ -489,8 +491,7 @@ class ChatView(QWidget):
         self.web.refresh_theme()
         self.theme.refresh_icons(self)
         self.set_status(self.status.full_text, self._ready)
-        for i in range(self.history.count()):
-            self.history.item(i).setIcon(self.theme.icon("chat", "muted"))
+        self.history.refresh_icons()
         for message in self.transcript.findChildren(Message):
             message.refresh_theme()
         self.settings.setValue("ui/theme", "light" if light else "dark")
@@ -525,8 +526,14 @@ class ChatView(QWidget):
         column.addWidget(self.files)
         column.addWidget(self.memory)
         self.section = label("Недавние", "section")
-        column.addWidget(self.section)
-        self.history = QListWidget()
+        heading = layout(row=True)
+        heading.addWidget(self.section)
+        heading.addStretch()
+        self.new_folder = self.button("folder", "Создать папку чатов", "  Папка +", "tools", 15)
+        heading.addWidget(self.new_folder)
+        column.addLayout(heading)
+        self.history = ChatList(self.theme)
+        self.new_folder.clicked.connect(lambda: self.history.folder_dialog())
         self.history.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.history.setIconSize(QSize(14, 14))
         self.history.setTextElideMode(Qt.TextElideMode.ElideRight)
@@ -823,7 +830,7 @@ class ChatView(QWidget):
 
     def _update_controls(self):
         available = not self._busy and not self._recording
-        for widget in (self.new_chat, self.history, self.memory, self.browser, self.read_tab, self.line,
+        for widget in (self.new_chat, self.new_folder, self.history, self.memory, self.browser, self.read_tab, self.line,
                        self.tools, self.hints, self.attach):
             widget.setEnabled(available)
         self.web.minimize_button.setEnabled(available)
@@ -832,18 +839,14 @@ class ChatView(QWidget):
         self.attachments.setEnabled(available)
         self.send.setEnabled(available and bool(self.line.toPlainText().strip() or self.attachments.images))
 
-    def show_history(self, chats, current):
-        self.history.clear()
-        query = self.search.text().casefold().strip()
-        for key, title in chats:
-            item = QListWidgetItem(self.theme.icon("chat", "muted"), title, self.history)
-            item.setData(Qt.ItemDataRole.UserRole, key)
-            item.setToolTip(title)
+    def show_history(self, chats, current, folders=()):
+        query = self.search.text().strip()
+        self.history.populate(chats, folders, current, bool(query))
+        for key, title, _, _ in chats:
             if key == current:
-                self.history.setCurrentItem(item)
                 self.title.set_full_text(title)
-        self.section.setVisible(bool(self.history.count() or query))
-        self.section.setText("Ничего не найдено" if not self.history.count() else "Недавние")
+                break
+        self.section.setText("Нет совпадений" if query and not chats else "Чаты")
 
     def show_chat(self, messages):
         self.streaming = None

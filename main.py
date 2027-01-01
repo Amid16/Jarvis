@@ -6,6 +6,9 @@
 другой интерфейс, например окно на PyQt6 (см. docs/UI_INTEGRATION.md).
 """
 
+import re
+import sqlite3
+
 from config import JARVIS_NAME
 from core.events import bus
 from core.jarvis import Jarvis
@@ -32,6 +35,53 @@ def listen_from_console(jarvis: Jarvis) -> str:
     input()
 
     return jarvis.stop_listening()
+
+
+def manage_chats(jarvis, text):
+    """Команды истории выполняются локально, без отправки текста модели."""
+    text = text.strip()
+    if text.casefold() == "чаты":
+        rows, folders = jarvis.chat_sidebar()
+        for folder, name in [*folders, (None, "Без папки")]:
+            if folder or any(row[3] is None for row in rows):
+                print(f"Папка {folder or 0} · {name}")
+            for key, title, pinned, parent in rows:
+                if parent == folder:
+                    print(f"  [{key}] {'★ ' if pinned else ''}{title}")
+        if not rows:
+            print("Сохранённых чатов пока нет.")
+        return True
+
+    name = re.fullmatch(r"создай папку чатов (.+)", text, re.I)
+    move = re.fullmatch(r"перемести чат (\d+) в папку (\d+)", text, re.I)
+    command = re.fullmatch(r"(закрепи|открепи|удали) чат (\d+)", text, re.I)
+    if not (name or move or command):
+        return False
+    try:
+        if name:
+            jarvis.organize_chats("create_folder", 0, name[1])
+        else:
+            rows, folders = jarvis.chat_sidebar()
+            titles = {row[0]: row[1] for row in rows}
+            key = int(move[1] if move else command[2])
+            if key not in titles:
+                raise ValueError("Укажи номер чата из списка «чаты».")
+            if move:
+                folder = int(move[2]) or None
+                if folder and folder not in dict(folders):
+                    raise ValueError("Укажи номер папки из списка «чаты».")
+                jarvis.organize_chats("move", key, folder)
+            elif command[1].casefold() == "удали":
+                if input(f"Удалить чат «{titles[key]}» со всеми вложениями? (да/нет) ").strip().casefold() != "да":
+                    print("Удаление отменено.")
+                    return True
+                jarvis.organize_chats("delete", key)
+            else:
+                jarvis.organize_chats("pin", key, command[1].casefold() == "закрепи")
+        print("История обновлена.")
+    except (ValueError, sqlite3.Error) as error:
+        print(f"Не удалось изменить историю. {error}")
+    return True
 
 
 def main():
@@ -66,12 +116,7 @@ def main():
             break
 
         command = user_message.strip().lower()
-        if command == "чаты":
-            chats = jarvis.list_chats()
-            for key, title in chats:
-                print(f"[{key}] {title}")
-            if not chats:
-                print("Сохранённых чатов пока нет.")
+        if manage_chats(jarvis, user_message):
             continue
 
         if command == "новый чат":

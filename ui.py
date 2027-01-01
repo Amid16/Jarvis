@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 
-from PyQt6.QtCore import QObject, QThread, QTimer, QUrl, Qt, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, QThread, QTimer, QUrl, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QDesktopServices, QFont
 from PyQt6.QtWidgets import QApplication, QMainWindow
 
@@ -31,7 +31,8 @@ class JarvisWorker(QObject):
     """Все обращения к ядру выполняются в рабочем потоке."""
 
     chat_loaded = pyqtSignal(int, list)
-    history_ready = pyqtSignal(str, list)
+    history_ready = pyqtSignal(str, list, list)
+    organized = pyqtSignal(str, int, object)
     reply_ready = pyqtSignal(int, object)
     delta_ready = pyqtSignal(str, str)
     speech_done = pyqtSignal(object, str)
@@ -76,9 +77,17 @@ class JarvisWorker(QObject):
     @pyqtSlot(str)
     def list_chats(self, query):
         try:
-            self.history_ready.emit(query, self.jarvis.list_chats(query))
+            self.history_ready.emit(query, *self.jarvis.chat_sidebar(query))
         except Exception as error:
             self.failed.emit(f"Не удалось загрузить историю. {error}")
+
+    @pyqtSlot(str, int, object)
+    def organize(self, action, key, value):
+        try:
+            self.jarvis.organize_chats(action, key, value)
+            self.organized.emit(action, key, value)
+        except Exception as error:
+            self.failed.emit(f"Не удалось изменить историю. {error}")
 
     @pyqtSlot(str, bool, object)
     def send(self, text, read_tab, images):
@@ -161,6 +170,7 @@ class MainWindow(QMainWindow):
     speech_requested = pyqtSignal(str, object)
     switch_requested = pyqtSignal(int)
     search_requested = pyqtSignal(str)
+    organize_requested = pyqtSignal(str, int, object)
     memories_requested = pyqtSignal()
     dictate_requested = pyqtSignal(bool)
     browser_requested = pyqtSignal()
@@ -225,8 +235,10 @@ class MainWindow(QMainWindow):
         self.search_timer.setInterval(150)
         self.search_timer.timeout.connect(self.refresh_history)
         self.view.search.textChanged.connect(lambda _: self.search_timer.start())
-        self.view.history.itemClicked.connect(self.select_chat)
-        self.view.history.itemActivated.connect(self.select_chat)
+        self.view.history.open_chat.connect(self.select_chat)
+        self.view.history.organize.connect(self.organize)
+        self.organize_requested.connect(self.worker.organize)
+        self.worker.organized.connect(self.on_organized)
         self.view.memory.clicked.connect(self.request_memories)
         self.view.files.clicked.connect(self.open_folder)
         self.view.workspace_image.triggered.connect(self.select_image)
@@ -249,9 +261,9 @@ class MainWindow(QMainWindow):
         if self.initialized and not self.closing:
             self.search_requested.emit(self.view.search.text())
 
-    def on_history(self, query, chats):
+    def on_history(self, query, chats, folders):
         if query == self.view.search.text():
-            self.view.show_history(chats, self.current)
+            self.view.show_history(chats, self.current, folders)
 
     def on_chat_loaded(self, key, messages):
         if self.initialized:
@@ -273,8 +285,31 @@ class MainWindow(QMainWindow):
             return
         self.switch_chat(0)
 
-    def select_chat(self, item):
-        key = item.data(Qt.ItemDataRole.UserRole)
+    def organize(self, action, key, value):
+        if self.closing or not self.view.history.isEnabled():
+            return
+        if action == "delete" and key == self.current:
+            self.stop_speech()
+        self.view.set_busy(True)
+        self.organize_requested.emit(action, key, value)
+
+    def on_organized(self, action, key, value):
+        if self.closing:
+            return
+        if action == "delete":
+            if key == self.current:
+                self.on_chat_loaded(0, [])
+                self.drafts.pop(key, None)
+                return
+            self.drafts.pop(key, None)
+        elif action == "move":
+            self.view.history.collapsed.discard(value)
+        elif action == "create_folder":
+            self.view.search.clear()
+        self.on_ready()
+        self.refresh_history()
+
+    def select_chat(self, key):
         if key != self.current:
             self.switch_chat(key)
 
